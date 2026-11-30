@@ -6,3 +6,11 @@ repos:
         name: shellcheck (bash)
         args: ["-s", "bash", "-S", "error"]
         files: '(^awsconfd$|\.sh$)'
+  - repo: local
+    hooks:
+      - id: awsconfd-checksum
+        name: awsconfd.sha256 matches awsconfd
+        entry: bash tests/check-checksum.sh
+        language: system
+        files: '^awsconfd(\.sha256)?$'
+        pass_filenames: false

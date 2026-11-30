@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      core_ref:
+        description: "workbench-core ref to test against (default: core's latest release)"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  module-ci:
+    # Pinned to a core release tag; Dependabot bumps it. core_ref empty means
+    # core's latest published release. awsconfd isn't in workbench's module
+    # catalog; the shared workflow adds the module from this repo's own URL,
+    # so the catalog doesn't matter.
+    permissions:
+      contents: read
+    uses: GingerGraham/workbench-core/.github/workflows/module-ci.yml@v2.34.1
+    with:
+      module_name: awsconfd
+      core_ref: ${{ github.event.inputs.core_ref || '' }}
