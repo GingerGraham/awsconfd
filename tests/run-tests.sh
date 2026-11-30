@@ -1314,6 +1314,134 @@ assert_exit "install.sh --local without a checkout exits 1" "1" "$rc"
 assert_contains "install.sh --local without a checkout explains why" "$out" "--local needs a checkout"
 
 # =============================================================================
+section "install.sh remote installs: release resolution, --ref, checksum required"
+# =============================================================================
+
+# A fake curl serves a pretend GitHub from $FAKE_ROOT/<ref>/{awsconfd,awsconfd.sha256}
+# and a releases/latest answer, and logs every URL it is asked for. No network.
+make_fake_github() {
+    local root="$1" ref
+    shift
+    mkdir -p "${root}/bin"
+    for ref in "$@"; do
+        mkdir -p "${root}/site/${ref}"
+        cp "$BIN" "${root}/site/${ref}/awsconfd"
+        if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$BIN" | awk '{print $1 "  awsconfd"}' > "${root}/site/${ref}/awsconfd.sha256"
+        else
+            shasum -a 256 "$BIN" | awk '{print $1 "  awsconfd"}' > "${root}/site/${ref}/awsconfd.sha256"
+        fi
+    done
+    cat > "${root}/bin/curl" << 'STUB'
+#!/bin/bash
+# Fake curl: the URL is the last argument.
+url="${*: -1}"
+url="${url%%\?*}"
+printf '%s\n' "$url" >> "$FAKE_LOG"
+case "$url" in
+    https://api.github.com/repos/*/releases/latest)
+        [[ -n ${FAKE_API_FAIL:-} ]] && exit 22
+        printf '{\n  "url": "x",\n  "tag_name": "%s",\n  "name": "release"\n}\n' "$FAKE_TAG"
+        ;;
+    https://github.com/GingerGraham/awsconfd/raw/*)
+        rel="${url#https://github.com/GingerGraham/awsconfd/raw/}"
+        [[ -f "${FAKE_ROOT}/site/${rel}" ]] || exit 22
+        cat "${FAKE_ROOT}/site/${rel}"
+        ;;
+    *) exit 22 ;;
+esac
+STUB
+    chmod +x "${root}/bin/curl"
+}
+
+# install.sh with no awsconfd beside it, so it takes the remote path.
+run_remote_install() {
+    local case_dir="$1"
+    shift
+    mkdir -p "${case_dir}/lonely"
+    cp "$INSTALLER" "${case_dir}/lonely/install.sh"
+    env PATH="${case_dir}/fake/bin:/usr/bin:/bin" HOME="$_case_home" \
+        FAKE_ROOT="${case_dir}/fake" FAKE_LOG="${case_dir}/curl.log" \
+        INSTALL_DIR="${case_dir}/bin" "$@" 2>&1
+}
+
+setup_case "install_remote_default_latest"
+make_fake_github "${_case_dir}/fake" v9.9.9 main
+out="$(FAKE_TAG=v9.9.9 run_remote_install "$_case_dir" bash "${_case_dir}/lonely/install.sh")"; rc=$?
+assert_exit "remote install resolves the latest release and exits 0" "0" "$rc"
+assert_contains "remote install says which ref it resolved" "$out" "Installing ref: v9.9.9"
+assert_contains "remote install fetched from the release tag" "$(cat "${_case_dir}/curl.log")" "/raw/v9.9.9/awsconfd"
+assert_true "remote install put an executable in place" "$([[ -x "${_case_dir}/bin/awsconfd" ]] && echo 0 || echo 1)"
+case "$(cat "${_case_dir}/curl.log")" in
+    *"/raw/main/"*) fail "default install does not read main" ;;
+    *) pass "default install does not read main" ;;
+esac
+
+setup_case "install_remote_ref_flag"
+make_fake_github "${_case_dir}/fake" v9.9.9 main
+out="$(FAKE_TAG=v9.9.9 run_remote_install "$_case_dir" bash "${_case_dir}/lonely/install.sh" --ref main)"; rc=$?
+assert_exit "--ref main exits 0" "0" "$rc"
+assert_contains "--ref main installs main" "$out" "Installing ref: main"
+case "$(cat "${_case_dir}/curl.log")" in
+    *api.github.com*) fail "--ref skips the releases lookup" ;;
+    *) pass "--ref skips the releases lookup" ;;
+esac
+
+setup_case "install_remote_ref_env_and_branch"
+make_fake_github "${_case_dir}/fake" v1.0.0 dev
+out="$(run_remote_install "$_case_dir" env AWSCONFD_REF=v1.0.0 bash "${_case_dir}/lonely/install.sh")"; rc=$?
+assert_exit "AWSCONFD_REF exits 0" "0" "$rc"
+assert_contains "AWSCONFD_REF selects the ref" "$out" "Installing ref: v1.0.0"
+out="$(run_remote_install "$_case_dir" env BRANCH=dev bash "${_case_dir}/lonely/install.sh")"; rc=$?
+assert_exit "BRANCH (compat) exits 0" "0" "$rc"
+assert_contains "BRANCH still selects the ref" "$out" "Installing ref: dev"
+
+setup_case "install_remote_api_failure"
+make_fake_github "${_case_dir}/fake" main
+out="$(FAKE_API_FAIL=1 run_remote_install "$_case_dir" bash "${_case_dir}/lonely/install.sh")"; rc=$?
+assert_exit "release lookup failure exits 1" "1" "$rc"
+assert_contains "release lookup failure hints at AWSCONFD_REF=main" "$out" "AWSCONFD_REF=main"
+assert_true "release lookup failure installs nothing" "$([[ ! -e "${_case_dir}/bin/awsconfd" ]] && echo 0 || echo 1)"
+
+setup_case "install_remote_missing_checksum"
+make_fake_github "${_case_dir}/fake" main
+rm -f "${_case_dir}/fake/site/main/awsconfd.sha256"
+out="$(run_remote_install "$_case_dir" bash "${_case_dir}/lonely/install.sh" --ref main)"; rc=$?
+assert_exit "a missing remote checksum is an error" "1" "$rc"
+assert_contains "a missing remote checksum says so" "$out" "awsconfd.sha256"
+assert_true "a missing remote checksum installs nothing" "$([[ ! -e "${_case_dir}/bin/awsconfd" ]] && echo 0 || echo 1)"
+
+setup_case "install_remote_checksum_mismatch"
+make_fake_github "${_case_dir}/fake" main
+printf '%064d  awsconfd\n' 0 > "${_case_dir}/fake/site/main/awsconfd.sha256"
+out="$(run_remote_install "$_case_dir" bash "${_case_dir}/lonely/install.sh" --ref main)"; rc=$?
+assert_exit "a checksum mismatch is an error" "1" "$rc"
+assert_contains "a checksum mismatch says so" "$out" "Checksum mismatch"
+
+setup_case "install_remote_non_github_repo"
+make_fake_github "${_case_dir}/fake" main
+out="$(run_remote_install "$_case_dir" env REPO=https://example.com/me/awsconfd bash "${_case_dir}/lonely/install.sh")"; rc=$?
+assert_exit "a non-GitHub REPO without a ref is an error" "1" "$rc"
+assert_contains "a non-GitHub REPO asks for AWSCONFD_REF" "$out" "AWSCONFD_REF"
+
+setup_case "install_ref_validation"
+out="$(run_remote_install "$_case_dir" bash "${_case_dir}/lonely/install.sh" --ref)"; rc=$?
+assert_exit "--ref without a value exits 2" "2" "$rc"
+make_fake_github "${_case_dir}/fake" main
+out="$(run_remote_install "$_case_dir" bash "${_case_dir}/lonely/install.sh" --ref '../evil')"; rc=$?
+assert_exit "a ref with .. is rejected" "1" "$rc"
+assert_contains "a bad ref says it is invalid" "$out" "invalid ref"
+
+setup_case "install_local_missing_checksum_still_warns"
+inst_dir="${_case_dir}/bin"
+mkdir -p "${_case_dir}/clone"
+cp "$BIN" "${_case_dir}/clone/awsconfd"
+cp "$INSTALLER" "${_case_dir}/clone/install.sh"
+out="$(INSTALL_DIR="$inst_dir" bash "${_case_dir}/clone/install.sh" --local 2>&1)"; rc=$?
+assert_exit "a local install without a checksum file still works" "0" "$rc"
+assert_contains "a local install without a checksum file warns" "$out" "WARNING"
+
+# =============================================================================
 printf '\n=== Summary ===\n'
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 if [[ $FAIL -gt 0 ]]; then

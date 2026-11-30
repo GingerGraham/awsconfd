@@ -36,8 +36,9 @@ openSUSE, Arch, macOS, and WSL2 (systemd assumed).
 curl -fsSL https://github.com/GingerGraham/awsconfd/raw/main/install.sh | bash
 ```
 
-The script downloads `awsconfd`, verifies its checksum against
-`awsconfd.sha256`, and leaves it at `~/.local/bin/awsconfd`. Your `PATH`
+The script installs the **latest release**. It downloads `awsconfd` and
+`awsconfd.sha256` from that release, verifies the checksum (a missing checksum
+is an error), and leaves it at `~/.local/bin/awsconfd`. Your `PATH`
 isn't touched without `--modify-path`. Read it before running it - that's
 the whole point of `curl | bash` being inspectable at the URL above.
 
@@ -55,9 +56,17 @@ If `~/.local/bin` isn't on your `PATH` and you'd rather do it yourself:
 export PATH="$PATH:$HOME/.local/bin"
 ```
 
+To install a specific tag, or the development branch, pass `--ref` (or set
+`AWSCONFD_REF`):
+
+```bash
+curl -fsSL https://github.com/GingerGraham/awsconfd/raw/main/install.sh | bash -s -- --ref main
+```
+
 Flags have environment-variable equivalents: `MODIFY_PATH=1` for
-`--modify-path`, plus `INSTALL_DIR`, `REPO` and `BRANCH`. `./install.sh --help`
-lists them.
+`--modify-path` and `AWSCONFD_REF` for `--ref`, plus `INSTALL_DIR` and `REPO`.
+`BRANCH` is still honoured as an older spelling of `AWSCONFD_REF`.
+`./install.sh --help` lists them.
 
 Or from a clone:
 

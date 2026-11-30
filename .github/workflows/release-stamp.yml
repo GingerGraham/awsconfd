@@ -1,0 +1,108 @@
+name: Release stamp
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-stamp-${{ github.head_ref }}
+  cancel-in-progress: false
+
+jobs:
+  stamp:
+    name: Stamp VERSION and checksum
+    # Same-repo release branches only; a fork's PR never gets the App key.
+    if: startsWith(github.head_ref, 'release/v') && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Work out the release version
+        id: v
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          version="${HEAD_REF#release/v}"
+          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'${HEAD_REF}' is not release/vX.Y.Z"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Stamp VERSION and regenerate the checksum
+        id: stamp
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          if ! grep -Eq '^readonly VERSION="[0-9]+\.[0-9]+\.[0-9]+"$' awsconfd; then
+            echo "::error::awsconfd has no 'readonly VERSION=\"X.Y.Z\"' line to stamp"
+            exit 1
+          fi
+          sed -E -i "s/^readonly VERSION=\"[0-9]+\.[0-9]+\.[0-9]+\"$/readonly VERSION=\"${VERSION}\"/" awsconfd
+          sha256sum awsconfd > awsconfd.sha256
+          if git diff --quiet -- awsconfd awsconfd.sha256; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Already stamped ${VERSION}."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Mint App token
+        id: app-token
+        if: steps.stamp.outputs.changed == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Commit the stamp to the release branch
+        if: steps.stamp.outputs.changed == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          BRANCH: ${{ github.head_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          VERSION: ${{ steps.v.outputs.version }}
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            const fs = require('fs');
+            const { owner, repo } = context.repo;
+            const blob = async (path) => (await github.rest.git.createBlob({
+              owner, repo,
+              content: fs.readFileSync(path).toString('base64'),
+              encoding: 'base64',
+            })).data.sha;
+            const { data: head } = await github.rest.git.getCommit({
+              owner, repo, commit_sha: process.env.HEAD_SHA,
+            });
+            const { data: tree } = await github.rest.git.createTree({
+              owner, repo,
+              base_tree: head.tree.sha,
+              tree: [
+                { path: 'awsconfd', mode: '100755', type: 'blob', sha: await blob('awsconfd') },
+                { path: 'awsconfd.sha256', mode: '100644', type: 'blob', sha: await blob('awsconfd.sha256') },
+              ],
+            });
+            const { data: commit } = await github.rest.git.createCommit({
+              owner, repo,
+              message: `chore(release): stamp awsconfd v${process.env.VERSION}`,
+              tree: tree.sha,
+              parents: [process.env.HEAD_SHA],
+            });
+            // Not forced: if the branch moved under us, fail and let the
+            // re-run triggered by that move do the stamping.
+            await github.rest.git.updateRef({
+              owner, repo,
+              ref: `heads/${process.env.BRANCH}`,
+              sha: commit.sha,
+              force: false,
+            });

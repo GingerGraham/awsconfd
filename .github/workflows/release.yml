@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump_type:
+        description: "Force a release at this minimum semver severity. Never downgrades what pending commits imply."
+        required: true
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      reason:
+        description: "Optional note for why this release is forced (release PR notes only)."
+        required: false
+        type: string
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    name: guard release trigger
+    runs-on: ubuntu-latest
+    outputs:
+      proceed: ${{ steps.decide.outputs.proceed }}
+    steps:
+      - name: Refuse manual dispatch from a non-main ref
+        if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Manual release dispatch must be run from main (got ${{ github.ref }})."
+          exit 1
+      - name: Decide whether this run should proceed
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message || '' }}
+        run: |
+          if [[ "${EVENT_NAME}" == "push" && "${HEAD_COMMIT_MESSAGE}" == chore\(release\):* ]]; then
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  ci:
+    needs: guard
+    if: needs.guard.outputs.proceed == 'true'
+    permissions:
+      contents: read
+    uses: GingerGraham/workbench-core/.github/workflows/module-ci.yml@v2.34.1
+    with:
+      module_name: awsconfd
+
+  release:
+    needs: [guard, ci]
+    if: needs.guard.outputs.proceed == 'true' && needs.ci.result == 'success'
+    permissions:
+      contents: read
+    uses: GingerGraham/workbench-core/.github/workflows/module-release.yml@v2.34.1
+    with:
+      bump_type: ${{ github.event.inputs.bump_type || '' }}
+      reason: ${{ github.event.inputs.reason || '' }}
+    secrets:
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}

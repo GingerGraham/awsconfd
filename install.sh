@@ -6,7 +6,10 @@ set -euo pipefail
 
 readonly INSTALLER_VERSION="1.1.0"
 REPO="${REPO:-https://github.com/GingerGraham/awsconfd}"
-BRANCH="${BRANCH:-main}"
+# Which version to install (remote installs only). In order of precedence:
+# --ref, AWSCONFD_REF, BRANCH (kept for compatibility), else the latest release.
+AWSCONFD_REF="${AWSCONFD_REF:-}"
+BRANCH="${BRANCH:-}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 MODIFY_PATH="${MODIFY_PATH:-0}"
 REQUIRE_LOCAL=0
@@ -23,19 +26,82 @@ else
     exit 1
 fi
 
+# True when $1 looks like a git tag or branch name we are willing to put in a URL.
+valid_ref() {
+    case "$1" in
+        ""|-*|*..*) return 1 ;;
+    esac
+    case "$1" in
+        *[!A-Za-z0-9._/-]*) return 1 ;;
+    esac
+    return 0
+}
+
+# Prints the ref to install. $1 is the download command.
+#   1. --ref / AWSCONFD_REF
+#   2. BRANCH (compatibility)
+#   3. the latest GitHub release of REPO
+resolve_ref() {
+    local download_cmd="$1" ref=""
+    if [[ -n $AWSCONFD_REF ]]; then
+        ref="$AWSCONFD_REF"
+    elif [[ -n $BRANCH ]]; then
+        ref="$BRANCH"
+    fi
+    if [[ -n $ref ]]; then
+        if ! valid_ref "$ref"; then
+            echo "ERROR: invalid ref: $ref" >&2
+            return 1
+        fi
+        printf '%s\n' "$ref"
+        return 0
+    fi
+
+    # The latest release needs the owner/repo, which we can only derive from
+    # a github.com URL.
+    local slug="${REPO%.git}"
+    slug="${slug%/}"
+    case "$slug" in
+        https://github.com/*/*) slug="${slug#https://github.com/}" ;;
+        *)
+            echo "ERROR: REPO is not a https://github.com/ URL, so the latest release can't be looked up" >&2
+            echo "  Set AWSCONFD_REF to the tag or branch to install." >&2
+            return 1
+            ;;
+    esac
+
+    local json tag
+    if ! json=$($download_cmd "https://api.github.com/repos/${slug}/releases/latest"); then
+        echo "ERROR: could not look up the latest release of ${slug}" >&2
+        echo "  Set AWSCONFD_REF=main to install the development branch." >&2
+        return 1
+    fi
+    tag="$(printf '%s\n' "$json" | sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    if [[ -z $tag ]] || ! valid_ref "$tag"; then
+        echo "ERROR: could not read a release tag for ${slug}" >&2
+        echo "  Set AWSCONFD_REF=main to install the development branch." >&2
+        return 1
+    fi
+    printf '%s\n' "$tag"
+}
+
 usage() {
     cat <<'USAGE'
-Usage: install.sh [--local] [--modify-path] [-h|--help]
+Usage: install.sh [--local] [--ref REF] [--modify-path] [-h|--help]
 
   --local        Install from the checkout this script sits in. Fails if
                  there is no awsconfd next to install.sh.
+  --ref REF      Install this tag or branch instead of the latest release,
+                 for example --ref main for the development branch.
+                 Same as AWSCONFD_REF=REF.
   --modify-path  If the install directory is not on PATH, append it to
                  ~/.bashrc (or ~/.zshrc). Same as MODIFY_PATH=1.
   -h, --help     Show this help.
 
 Environment variables:
   REPO          Repository URL (default: https://github.com/GingerGraham/awsconfd)
-  BRANCH        Branch to download from (default: main)
+  AWSCONFD_REF  Tag or branch to install (default: the latest release)
+  BRANCH        Older spelling of AWSCONFD_REF, still honoured
   INSTALL_DIR   Install directory (default: ~/.local/bin)
   MODIFY_PATH   Set to 1 for the same effect as --modify-path
 
@@ -49,6 +115,14 @@ main() {
         case "$1" in
             --local) REQUIRE_LOCAL=1; shift ;;
             --modify-path) MODIFY_PATH=1; shift ;;
+            --ref)
+                if [[ $# -lt 2 || -z $2 ]]; then
+                    echo "ERROR: --ref needs a value (a tag or branch)" >&2
+                    return 2
+                fi
+                AWSCONFD_REF="$2"
+                shift 2
+                ;;
             -h|--help) usage; return 0 ;;
             *)
                 echo "ERROR: unknown option: $1" >&2
@@ -61,7 +135,6 @@ main() {
     echo "awsconfd installer"
     echo "Installer version: $INSTALLER_VERSION"
     echo "Repository: $REPO"
-    echo "Branch: $BRANCH"
     echo "Install directory: $INSTALL_DIR"
     echo ""
 
@@ -98,14 +171,11 @@ main() {
         exit 1
     fi
 
-    local script_url="${REPO//.git/}/raw/$BRANCH/awsconfd"
-    local checksum_url="${REPO//.git/}/raw/$BRANCH/awsconfd.sha256"
     if [[ "$source_mode" == "local" ]]; then
         echo "Source mode: local checkout"
         echo "  from: $source_desc"
     else
         echo "Source mode: remote download"
-        echo "Downloading awsconfd..."
 
         # Detect which download tool to use
         local download_cmd
@@ -118,20 +188,34 @@ main() {
             exit 1
         fi
 
+        local ref
+        ref=$(resolve_ref "$download_cmd") || exit 1
+        echo "Installing ref: $ref"
+
+        local base_url="${REPO%.git}"
+        base_url="${base_url%/}"
+        local script_url="${base_url}/raw/${ref}/awsconfd"
+        local checksum_url="${base_url}/raw/${ref}/awsconfd.sha256"
+
         local cache_bust
         cache_bust=$(date +%s)
         local script_url_cb="${script_url}?_=${cache_bust}"
         local checksum_url_cb="${checksum_url}?_=${cache_bust}"
 
+        echo "Downloading awsconfd..."
         echo "  from: $script_url"
 
         if ! $download_cmd "$script_url_cb" > "$source_script"; then
-            echo "ERROR: Failed to download awsconfd" >&2
+            echo "ERROR: Failed to download awsconfd (ref: $ref)" >&2
             exit 1
         fi
 
+        # The checksum is published with every release and kept true on every
+        # commit, so for a remote install a missing one is an error, not a
+        # warning. It guards against a corrupted transfer; it isn't a signature.
         if ! $download_cmd "$checksum_url_cb" > "$source_checksum"; then
-            echo "WARNING: Could not verify checksum (checksum file not found)" >&2
+            echo "ERROR: Could not download awsconfd.sha256 (ref: $ref); refusing to install unverified code" >&2
+            exit 1
         fi
     fi
 
