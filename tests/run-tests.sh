@@ -975,6 +975,52 @@ rc=$?
 assert_exit "watch --install with no systemd/launchd exits 0" "0" "$rc"
 assert_contains "watch --install prints Layer-3 recommendation" "$out" "hook"
 
+# A workbench-style layout: <modules>/awsconfd/{snapshots/x/, current -> snapshots/x}.
+# The path contains workbench/modules so _managed_by_workbench recognises it.
+setup_case "watch_through_current_link"
+"$BIN" init -y >/dev/null 2>&1
+WB_MOD="${_case_dir}/share/workbench/modules/awsconfd"
+mkdir -p "${WB_MOD}/snapshots/x"
+cp "$BIN" "${WB_MOD}/snapshots/x/awsconfd"
+ln -s snapshots/x "${WB_MOD}/current"
+
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    printf '  [SKIP] systemd unit path test: macOS takes the launchd path\n'
+else
+    _fakebin="${_case_dir}/fakebin"
+    mkdir -p "$_fakebin"
+    cat > "$_fakebin/systemctl" << 'STUB'
+#!/bin/sh
+# Stub: answer "running" for the liveness probe, log everything else.
+case "$*" in
+    "--user is-system-running") echo running ;;
+    *) echo "$*" >> "$SYSTEMCTL_LOG" ;;
+esac
+exit 0
+STUB
+    chmod +x "$_fakebin/systemctl"
+    out="$(PATH="${_fakebin}:${PATH}" SYSTEMCTL_LOG="${_case_dir}/systemctl.log" XDG_RUNTIME_DIR="${_case_dir}/no-runtime-dir" "${WB_MOD}/current/awsconfd" watch --install 2>&1)"
+    rc=$?
+    assert_exit "watch --install through a current link exits 0" "0" "$rc"
+    unit="${XDG_CONFIG_HOME}/systemd/user/awsconfd-build.service"
+    if [[ -f $unit ]]; then
+        assert_contains "unit ExecStart goes through the current link" "$(cat "$unit")" "ExecStart=${WB_MOD}/current/awsconfd build --quiet"
+        case "$(cat "$unit")" in
+            *snapshots*) fail "unit does not pin a snapshot path" "$(grep ExecStart "$unit")" ;;
+            *) pass "unit does not pin a snapshot path" ;;
+        esac
+    else
+        fail "watch --install wrote awsconfd-build.service" "$out"
+    fi
+fi
+
+out="$("${WB_MOD}/current/awsconfd" uninstall 2>&1)"
+assert_contains "uninstall on a workbench copy points at wb remove" "$out" "wb remove awsconfd"
+setup_case "uninstall_standalone_copy"
+"$BIN" init -y >/dev/null 2>&1
+out="$("$BIN" uninstall 2>&1)"
+assert_contains "uninstall on a standalone copy says to rm the binary" "$out" "to remove the binary: rm"
+
 # =============================================================================
 section "Status"
 # =============================================================================

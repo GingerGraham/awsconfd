@@ -378,6 +378,20 @@ See [`docs/validation.md`](docs/validation.md) for detail.
 repo doesn't have set up). Re-run `install.sh`, or `git pull` +
 `./install.sh --local` from a clone, in the meantime.
 
+## Using awsconfd with workbench
+
+If you use [workbench](https://github.com/GingerGraham/workbench-core), you
+can track awsconfd as a module and get the shell function, prompt hook, tab
+completion and `wb tools install awsconfd` without editing your rc files:
+
+```bash
+wb add awsconfd https://github.com/GingerGraham/awsconfd.git
+```
+
+This is optional; the install above is complete on its own. See
+[`docs/workbench.md`](docs/workbench.md) for moving from a standalone install
+and for removal. Run `awsconfd watch --uninstall` before `wb remove awsconfd`.
+
 ## Contributing / running the tests
 
 ```bash
@@ -404,6 +418,7 @@ commit both files together; `tests/check-checksum.sh` fails CI if they drift.
 - [`docs/numbering.md`](docs/numbering.md) - the scheme manifest
 - [`docs/watcher.md`](docs/watcher.md) - all four watcher layers
 - [`docs/validation.md`](docs/validation.md) - every rule and its fix
+- [`docs/workbench.md`](docs/workbench.md) - using awsconfd as a workbench module
 
 ## License
 

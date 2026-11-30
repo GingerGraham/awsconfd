@@ -123,7 +123,11 @@ _display_path() {
 }
 
 # Resolve this script's own absolute path without readlink -f / realpath
-# (both forbidden - absent or inconsistent on stock macOS).
+# (both forbidden - absent or inconsistent on stock macOS). The directory is
+# kept logical, not physically resolved: a path through a symlinked directory
+# stays that way, so a watcher unit that records it keeps working when the
+# link moves (workbench flips <module>/current on every update and deletes
+# old snapshots).
 _self_path() {
     local p="$0"
     case "$p" in
@@ -132,10 +136,29 @@ _self_path() {
     esac
     [[ -n $p ]] || return 1
     local dir base
-    dir="$(cd "$(dirname "$p")" 2>/dev/null && pwd -P)" || return 1
+    # Logical, not physical (no -P): see the comment above.
+    dir="$(cd "$(dirname "$p")" 2>/dev/null && pwd)" || return 1
     base="$(basename "$p")"
     printf '%s/%s\n' "$dir" "$base"
     return 0
+}
+
+# True when this copy of awsconfd is one workbench manages: the script sits
+# in a workbench module directory, directly or through a link (wb tools
+# install). Such a copy is updated and removed with wb, never in place.
+_managed_by_workbench() {
+    local self target
+    self="$(_self_path)" || return 1
+    case "$self" in
+        */workbench/modules/*) return 0 ;;
+    esac
+    if [[ -L $self ]]; then
+        target="$(readlink "$self")"
+        case "$target" in
+            */workbench/modules/*) return 0 ;;
+        esac
+    fi
+    return 1
 }
 
 # Read every line of a file into the global LINES[] array (1-indexed by
@@ -3541,7 +3564,12 @@ cmd_uninstall() {
 
     _watch_uninstall
 
-    _info "to remove the binary: rm $(_self_path 2>/dev/null || echo "<path to awsconfd>")"
+    if _managed_by_workbench; then
+        _info "this copy is managed by workbench: remove it with 'wb remove awsconfd'"
+        _info "(and 'rm ~/.local/bin/awsconfd' if you linked it with 'wb tools install awsconfd')"
+    else
+        _info "to remove the binary: rm $(_self_path 2>/dev/null || echo "<path to awsconfd>")"
+    fi
 
     if [[ $purge -eq 1 ]]; then
         if _confirm "restore the newest backup over $(_display_path "$AWSCONFD_CONFIG_FILE")?" 0; then
