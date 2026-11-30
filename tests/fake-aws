@@ -1,0 +1,655 @@
+#!/bin/bash
+# tests/fake-aws - a stand-in for the AWS CLI v2, for the test suite.
+#
+# Install it on PATH under the name `aws` (tests/run-tests.sh does this with
+# a symlink). It covers only what awsconfd uses or plans to use:
+#
+#   aws --version
+#   aws configure set <varname> <value> [--profile NAME | --sso-session NAME]
+#   aws configure list-profiles
+#
+# `configure set` is a port of the AWS CLI's ConfigFileWriter, so it edits
+# files the way the real CLI does, quirks included: where new keys and
+# sections land, the bare [p] section for profile names that are substrings
+# of "plugins", and the blank line left inside a nested block. The cases it
+# must match are in tests/aws-cli-scenarios.sh and the transcript recorded
+# from the real CLI is tests/fixtures/aws-cli-scenarios.golden.
+# dev/aws-cli-offload-notes.md describes the behaviour in prose.
+#
+# Test controls (environment variables):
+#   FAKE_AWS_VERSION  version to report and to gate features on (default
+#                     2.42.7). Below 2.34.22, --sso-session is rejected like
+#                     the real CLI rejects it.
+#   FAKE_AWS_LOG      if set, every invocation is appended to this file, one
+#                     line per call, arguments shell-quoted.
+#   FAKE_AWS_EXIT     if set, exit with this code after logging and do
+#                     nothing else (simulates a broken CLI).
+#
+# Written for bash 3.2 like the rest of the repo.
+set -u
+
+FAKE_VERSION="${FAKE_AWS_VERSION:-2.42.7}"
+SSO_SESSION_MIN_VERSION="2.34.22"
+
+# Keys the real CLI sends to the credentials file instead of config.
+CREDENTIAL_KEYS="aws_access_key_id aws_secret_access_key aws_session_token aws_security_token"
+
+# The real CLI tests `profile in PREDEFINED_SECTION_NAMES`, and in v2 that
+# constant behaves as the string "plugins", so the test is a substring test.
+PREDEFINED_SECTION_NAMES="plugins"
+
+# _quote_arg <arg> - print an argument so it reads back as one shell word.
+# Plain words print as they are; anything else is single-quoted. Used
+# instead of printf %q, whose output differs between bash versions.
+_quote_arg() {
+    local arg="$1"
+    case "$arg" in
+        "" | *[!A-Za-z0-9_./:=@%+,-]*)
+            printf "'%s'" "$(printf '%s' "$arg" | sed "s/'/'\\\\''/g")"
+            ;;
+        *)
+            printf '%s' "$arg"
+            ;;
+    esac
+}
+
+if [[ -n ${FAKE_AWS_LOG:-} ]]; then
+    {
+        printf 'aws'
+        for arg in "$@"; do
+            printf ' '
+            _quote_arg "$arg"
+        done
+        printf '\n'
+    } >> "$FAKE_AWS_LOG"
+fi
+
+if [[ -n ${FAKE_AWS_EXIT:-} ]]; then
+    exit "$FAKE_AWS_EXIT"
+fi
+
+_param_error() {
+    printf '\naws: [ERROR]: An error occurred (ParamValidation): %s\n\n' "$1" >&2
+    exit 252
+}
+
+# _version_at_least <have> <want> - numeric dotted-version comparison,
+# without sort -V.
+_version_at_least() {
+    local have="$1" want="$2"
+    local have_rest="$have" want_rest="$want"
+    local have_part want_part
+    while [[ -n $have_rest || -n $want_rest ]]; do
+        have_part="${have_rest%%.*}"
+        want_part="${want_rest%%.*}"
+        if [[ $have_rest == *.* ]]; then
+            have_rest="${have_rest#*.}"
+        else
+            have_rest=""
+        fi
+        if [[ $want_rest == *.* ]]; then
+            want_rest="${want_rest#*.}"
+        else
+            want_rest=""
+        fi
+        have_part="${have_part:-0}"
+        want_part="${want_part:-0}"
+        if [[ $have_part -gt $want_part ]]; then
+            return 0
+        fi
+        if [[ $have_part -lt $want_part ]]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+_trim() {
+    local value="$1"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
+}
+
+_lower() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+# --- reading files into CONTENTS[] -------------------------------------
+# Like Python's readlines(): each element is one line including its "\n",
+# except a final line with no newline.
+CONTENTS=()
+_read_contents() {
+    local file="$1" line
+    CONTENTS=()
+    while IFS= read -r line; do
+        CONTENTS+=("${line}"$'\n')
+    done < "$file"
+    if [[ -n ${line:-} ]]; then
+        CONTENTS+=("$line")
+    fi
+}
+
+_write_contents() {
+    local file="$1" i=0
+    : > "$file"
+    while [[ $i -lt ${#CONTENTS[@]} ]]; do
+        printf '%s' "${CONTENTS[$i]}" >> "$file"
+        i=$((i + 1))
+    done
+}
+
+# _insert_at <index> <text> - Python list.insert(): an index past the end
+# appends.
+_insert_at() {
+    local index="$1" text="$2"
+    local -a updated=()
+    local i=0 inserted=0
+    while [[ $i -lt ${#CONTENTS[@]} ]]; do
+        if [[ $i -eq $index ]]; then
+            updated+=("$text")
+            inserted=1
+        fi
+        updated+=("${CONTENTS[$i]}")
+        i=$((i + 1))
+    done
+    if [[ $inserted -eq 0 ]]; then
+        updated+=("$text")
+    fi
+    CONTENTS=(${updated[@]+"${updated[@]}"})
+}
+
+# --- the AWS CLI's two line regexes ------------------------------------
+# SECTION_REGEX = ^\s*\[(?P<header>[^]]+)\]
+# Sets SECTION_MATCH to the matched text (group 0, leading space included).
+_section_regex() {
+    local line="${1%$'\n'}"
+    local stripped="${line#"${line%%[![:space:]]*}"}"
+    local leading="${line%"$stripped"}"
+    SECTION_MATCH=""
+    [[ $stripped == "["* ]] || return 1
+    local rest="${stripped#\[}"
+    [[ $rest == *"]"* ]] || return 1
+    local header="${rest%%]*}"
+    [[ -n $header ]] || return 1
+    SECTION_MATCH="${leading}[${header}]"
+    return 0
+}
+
+# OPTION_REGEX = (?P<option>[^:=][^:=]*)\s*(?P<vi>[:=])\s*(?P<value>.*)$
+# used with search(), so the match starts at the first character that is not
+# ':' or '='. Sets OPTION_KEY (stripped) and OPTION_INDENT.
+_option_regex() {
+    local line="${1%$'\n'}"
+    local from_start="${line#"${line%%[!:=]*}"}"
+    OPTION_KEY=""
+    OPTION_INDENT=0
+    [[ -n $from_start ]] || return 1
+    [[ $from_start == *[:=]* ]] || return 1
+    local option="${from_start%%[:=]*}"
+    local option_lstripped="${option#"${option%%[![:space:]]*}"}"
+    OPTION_INDENT=$((${#option} - ${#option_lstripped}))
+    OPTION_KEY="$(_trim "$option")"
+    return 0
+}
+
+# --- ConfigFileWriter ---------------------------------------------------
+# The value being written: NEW_KEY = NEW_VALUE, or, when NEW_SUBKEY is set,
+# the nested form NEW_KEY = { NEW_SUBKEY = NEW_VALUE }. NEW_PENDING is 1
+# until the value has been written.
+NEW_KEY=""
+NEW_SUBKEY=""
+NEW_VALUE=""
+NEW_PENDING=1
+
+_new_values_text() {
+    local indent="$1"
+    if [[ $NEW_PENDING -eq 0 ]]; then
+        printf ''
+        return 0
+    fi
+    if [[ -n $NEW_SUBKEY ]]; then
+        printf '%s%s =\n%s    %s = %s\n' "$indent" "$NEW_KEY" "$indent" "$NEW_SUBKEY" "$NEW_VALUE"
+    else
+        printf '%s%s = %s\n' "$indent" "$NEW_KEY" "$NEW_VALUE"
+    fi
+}
+
+# _insert_new_values <line_number> [indent]
+_insert_new_values() {
+    local line_number="$1" indent="${2:-}"
+    local text
+    text="$(_new_values_text "$indent"; printf 'x')"
+    text="${text%x}"
+    NEW_PENDING=0
+    _insert_at $((line_number + 1)) "$text"
+}
+
+_insert_new_subvalue() {
+    local line_number="$1"
+    local text=""
+    if [[ $NEW_PENDING -eq 1 ]]; then
+        text="    ${NEW_SUBKEY} = ${NEW_VALUE}"$'\n'
+    fi
+    NEW_PENDING=0
+    _insert_at $((line_number + 1)) "$text"
+}
+
+_create_file() {
+    local file="$1"
+    local dir
+    dir="$(dirname "$file")"
+    [[ -d $dir ]] || mkdir -p "$dir"
+    (umask 077 && : > "$file")
+}
+
+_write_new_section() {
+    local section="$1" file="$2"
+    if [[ -s $file && -n "$(tail -c 1 "$file")" ]]; then
+        printf '\n' >> "$file"
+    fi
+    {
+        printf '[%s]\n' "$section"
+        _new_values_text ""
+    } >> "$file"
+    NEW_PENDING=0
+}
+
+_matches_section() {
+    local matched="$1" section="$2"
+    [[ $matched == "[${section}]" ]] && return 0
+    if [[ $section == *" "* ]]; then
+        local first="${section%% *}" rest="${section#* }"
+        [[ $matched == "[${first} \"${rest}\"]" ]] && return 0
+    fi
+    return 1
+}
+
+# Sets SECTION_START to the index of the section's header line.
+_find_section_start() {
+    local section="$1" i=0 line stripped
+    while [[ $i -lt ${#CONTENTS[@]} ]]; do
+        line="${CONTENTS[$i]}"
+        stripped="$(_trim "$line")"
+        if [[ $stripped == "#"* || $stripped == ";"* ]]; then
+            i=$((i + 1))
+            continue
+        fi
+        if _section_regex "$line" && _matches_section "$SECTION_MATCH" "$section"; then
+            SECTION_START=$i
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# Port of _update_subattributes. Returns non-zero where the real CLI would
+# crash on an unset variable (a nested key with nothing after it).
+_update_subattributes() {
+    local index="$1" starting_indent="$2"
+    local i=$((index + 1)) current_indent="" line
+    while [[ $i -lt ${#CONTENTS[@]} ]]; do
+        line="${CONTENTS[$i]}"
+        if _option_regex "$line"; then
+            current_indent=$OPTION_INDENT
+            if [[ $NEW_PENDING -eq 1 && $OPTION_KEY == "$NEW_SUBKEY" ]]; then
+                local pad=""
+                while [[ ${#pad} -lt $current_indent ]]; do
+                    pad="${pad} "
+                done
+                CONTENTS[$i]="${pad}${OPTION_KEY} = ${NEW_VALUE}"$'\n'
+                NEW_PENDING=0
+            fi
+        fi
+        [[ -n $current_indent ]] || return 1
+        if [[ $starting_indent -eq $current_indent ]] || _section_regex "$line"; then
+            _insert_new_subvalue $((i - 1))
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    [[ -n $current_indent ]] || return 1
+    if [[ $starting_indent -ne $current_indent ]]; then
+        _insert_new_subvalue $((i - 1))
+    fi
+    return 0
+}
+
+# Port of _update_section_contents. Returns 1 when the section is absent.
+_update_section_contents() {
+    local section="$1"
+    _find_section_start "$section" || return 1
+    local last_matching_line=$SECTION_START
+    local j=$((SECTION_START + 1)) line
+    while [[ $j -lt ${#CONTENTS[@]} ]]; do
+        line="${CONTENTS[$j]}"
+        if _section_regex "$line"; then
+            _insert_new_values "$last_matching_line"
+            return 0
+        fi
+        if _option_regex "$line"; then
+            last_matching_line=$j
+            if [[ $NEW_PENDING -eq 1 && $OPTION_KEY == "$NEW_KEY" ]]; then
+                if [[ -z $NEW_SUBKEY ]]; then
+                    CONTENTS[$j]="${OPTION_KEY} = ${NEW_VALUE}"$'\n'
+                    NEW_PENDING=0
+                else
+                    _update_subattributes "$j" "$OPTION_INDENT" || return 2
+                    return 0
+                fi
+            fi
+        fi
+        j=$((j + 1))
+    done
+    if [[ $NEW_PENDING -eq 1 ]]; then
+        local last_index=$((${#CONTENTS[@]} - 1))
+        if [[ ${CONTENTS[$last_index]} != *$'\n' ]]; then
+            CONTENTS+=($'\n')
+        fi
+        _insert_new_values $((last_matching_line + 1))
+    fi
+    return 0
+}
+
+# _update_config <section> <file>
+_update_config() {
+    local section="$1" file="$2"
+    if [[ ! -f $file ]]; then
+        _create_file "$file"
+        _write_new_section "$section" "$file"
+        return 0
+    fi
+    _read_contents "$file"
+    local rc=0
+    _update_section_contents "$section" || rc=$?
+    case $rc in
+        0) _write_contents "$file" ;;
+        1) _write_new_section "$section" "$file" ;;
+        *)
+            printf '\naws: [ERROR]: local variable referenced before assignment\n' >&2
+            exit 255
+            ;;
+    esac
+    return 0
+}
+
+# --- parsing, as botocore's RawConfigParser does ------------------------
+# _parse_check <file> - exits 255 like the real CLI when the file has a
+# duplicate section, a duplicate key in one section (keys compare
+# case-insensitively), a key before the first section, or a line that is
+# none of section, key, comment, blank or continuation.
+_parse_check() {
+    local file="$1"
+    [[ -f $file ]] || return 0
+    local line stripped in_section=0 in_option=0
+    local seen_sections=$'\n' seen_keys=$'\n'
+    local bad=0
+    while IFS= read -r line || [[ -n $line ]]; do
+        stripped="$(_trim "$line")"
+        if [[ -z $stripped || $stripped == "#"* || $stripped == ";"* ]]; then
+            continue
+        fi
+        if [[ $line == [[:space:]]* && $in_option -eq 1 ]]; then
+            continue
+        fi
+        if [[ $stripped == "["*"]" ]]; then
+            local name="${stripped#\[}"
+            name="${name%]}"
+            if [[ $seen_sections == *$'\n'"${name}"$'\n'* ]]; then
+                bad=1
+                break
+            fi
+            seen_sections="${seen_sections}${name}"$'\n'
+            seen_keys=$'\n'
+            in_section=1
+            in_option=0
+            continue
+        fi
+        if [[ $stripped == *[:=]* && $in_section -eq 1 ]]; then
+            local key
+            key="$(_lower "$(_trim "${stripped%%[:=]*}")")"
+            if [[ $seen_keys == *$'\n'"${key}"$'\n'* ]]; then
+                bad=1
+                break
+            fi
+            seen_keys="${seen_keys}${key}"$'\n'
+            in_option=1
+            continue
+        fi
+        bad=1
+        break
+    done < "$file"
+    if [[ $bad -eq 1 ]]; then
+        printf '\naws: [ERROR]: Unable to parse config file: %s\n\n' "$file" >&2
+        exit 255
+    fi
+    return 0
+}
+
+# _shlex_words <text> - sets SHLEX_COUNT to the number of words
+# shlex.split() gives and SHLEX_SECOND to the second word. Handles quotes,
+# not escapes.
+_shlex_words() {
+    local text="$1" count=0 word="" in_word=0 quote="" char
+    local i=0
+    SHLEX_SECOND=""
+    while [[ $i -lt ${#text} ]]; do
+        char="${text:$i:1}"
+        if [[ -n $quote ]]; then
+            if [[ $char == "$quote" ]]; then
+                quote=""
+            else
+                word="${word}${char}"
+            fi
+        elif [[ $char == "'" || $char == '"' ]]; then
+            quote="$char"
+            in_word=1
+        elif [[ $char == [[:space:]] ]]; then
+            if [[ $in_word -eq 1 ]]; then
+                count=$((count + 1))
+                [[ $count -eq 2 ]] && SHLEX_SECOND="$word"
+                word=""
+                in_word=0
+            fi
+        else
+            word="${word}${char}"
+            in_word=1
+        fi
+        i=$((i + 1))
+    done
+    if [[ $in_word -eq 1 ]]; then
+        count=$((count + 1))
+        [[ $count -eq 2 ]] && SHLEX_SECOND="$word"
+    fi
+    SHLEX_COUNT=$count
+}
+
+# _profiles_in <file> <kind> - kind "config" applies botocore's rules
+# ([default] and [profile NAME]); kind "credentials" takes every section.
+_profiles_in() {
+    local file="$1" kind="$2" line stripped name
+    [[ -f $file ]] || return 0
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ $line == "["*"]"* ]] || continue
+        stripped="$(_trim "$line")"
+        name="${stripped#\[}"
+        name="${name%%]*}"
+        if [[ $kind == "credentials" ]]; then
+            printf '%s\n' "$name"
+            continue
+        fi
+        if [[ $name == "default" ]]; then
+            printf 'default\n'
+        elif [[ $name == profile* ]]; then
+            _shlex_words "$name"
+            if [[ $SHLEX_COUNT -eq 2 ]]; then
+                printf '%s\n' "$SHLEX_SECOND"
+            fi
+        fi
+    done < "$file"
+}
+
+# --- commands ------------------------------------------------------------
+CONFIG_FILE="${AWS_CONFIG_FILE:-${HOME}/.aws/config}"
+CREDENTIALS_FILE="${AWS_SHARED_CREDENTIALS_FILE:-${HOME}/.aws/credentials}"
+
+_cmd_list_profiles() {
+    _parse_check "$CONFIG_FILE"
+    _parse_check "$CREDENTIALS_FILE"
+    local all=$'\n' name
+    while IFS= read -r name; do
+        [[ -n $name ]] || continue
+        if [[ $all != *$'\n'"${name}"$'\n'* ]]; then
+            all="${all}${name}"$'\n'
+            printf '%s\n' "$name"
+        fi
+    done <<EOF
+$(_profiles_in "$CONFIG_FILE" config; _profiles_in "$CREDENTIALS_FILE" credentials)
+EOF
+    return 0
+}
+
+_is_predefined() {
+    local name="$1"
+    [[ -n $name && $PREDEFINED_SECTION_NAMES == *"$name"* ]]
+}
+
+_is_credential_key() {
+    local key="$1" candidate
+    for candidate in $CREDENTIAL_KEYS; do
+        [[ $candidate == "$key" ]] && return 0
+    done
+    return 1
+}
+
+# profile_to_section: "profile NAME", with NAME single-quoted (shlex.quote)
+# when it contains a space or a tab.
+_profile_to_section() {
+    local name="$1"
+    if [[ $name == *[[:blank:]]* ]]; then
+        local escaped
+        escaped="$(printf '%s' "$name" | sed "s/'/'\"'\"'/g")"
+        name="'${escaped}'"
+    fi
+    printf 'profile %s' "$name"
+}
+
+_cmd_set() {
+    local varname="$1" value="$2" profile_opt="$3" sso_session="$4"
+    _parse_check "$CONFIG_FILE"
+
+    if [[ -n $sso_session ]]; then
+        if [[ $varname == *.* ]]; then
+            NEW_KEY="${varname%%.*}"
+            NEW_SUBKEY="${varname#*.}"
+        else
+            NEW_KEY="$varname"
+        fi
+        NEW_VALUE="$value"
+        _update_config "sso-session ${sso_session}" "$CONFIG_FILE"
+        return 0
+    fi
+
+    local session_profile="${profile_opt:-${AWS_PROFILE:-}}"
+    local profile="default"
+    NEW_VALUE="$value"
+    if [[ $varname != *.* ]]; then
+        [[ -n $session_profile ]] && profile="$session_profile"
+        NEW_KEY="$varname"
+    else
+        local -a parts=()
+        local rest="$varname"
+        while [[ $rest == *.* ]]; do
+            parts+=("${rest%%.*}")
+            rest="${rest#*.}"
+        done
+        parts+=("$rest")
+        if [[ ${parts[0]} == "default" || ${parts[0]} == "profile" ]]; then
+            local -a remaining=()
+            if [[ ${parts[0]} == "default" ]]; then
+                profile="default"
+                remaining=("${parts[@]:1}")
+            else
+                profile="${parts[1]}"
+                remaining=("${parts[@]:2}")
+            fi
+            NEW_KEY="${remaining[0]}"
+            if [[ ${#remaining[@]} -eq 2 ]]; then
+                NEW_SUBKEY="${remaining[1]}"
+            fi
+        elif ! _is_predefined "${parts[0]}"; then
+            [[ -n $session_profile ]] && profile="$session_profile"
+            NEW_KEY="${parts[0]}"
+            if [[ ${#parts[@]} -eq 2 ]]; then
+                NEW_SUBKEY="${parts[1]}"
+            fi
+        elif [[ ${#parts[@]} -eq 2 ]]; then
+            profile="${parts[0]}"
+            NEW_KEY="${parts[1]}"
+        fi
+    fi
+
+    local section file="$CONFIG_FILE"
+    if _is_credential_key "$NEW_KEY"; then
+        section="$profile"
+        file="$CREDENTIALS_FILE"
+    elif _is_predefined "$profile" || [[ $profile == "default" ]]; then
+        section="$profile"
+    else
+        section="$(_profile_to_section "$profile")"
+    fi
+    _update_config "$section" "$file"
+    return 0
+}
+
+# --- argument handling ----------------------------------------------------
+POSITIONAL=()
+PROFILE_OPT=""
+SSO_SESSION_OPT=""
+SSO_SESSION_GIVEN=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --version)
+            printf 'aws-cli/%s Python/3.13.0 Linux/6.0.0 exe/x86_64.fake\n' "$FAKE_VERSION"
+            exit 0
+            ;;
+        --profile)
+            [[ $# -ge 2 ]] || _param_error "argument --profile: expected one argument"
+            PROFILE_OPT="$2"
+            shift 2
+            ;;
+        --sso-session)
+            [[ $# -ge 2 ]] || _param_error "argument --sso-session: expected one argument"
+            SSO_SESSION_OPT="$2"
+            SSO_SESSION_GIVEN=1
+            shift 2
+            ;;
+        *)
+            POSITIONAL+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [[ ${#POSITIONAL[@]} -lt 2 || ${POSITIONAL[0]} != "configure" ]]; then
+    printf 'fake-aws: unsupported command: %s\n' "${POSITIONAL[*]:-}" >&2
+    exit 252
+fi
+
+case "${POSITIONAL[1]}" in
+    set)
+        if [[ $SSO_SESSION_GIVEN -eq 1 ]] && ! _version_at_least "$FAKE_VERSION" "$SSO_SESSION_MIN_VERSION"; then
+            _param_error "Unknown options: --sso-session, ${SSO_SESSION_OPT}"
+        fi
+        [[ ${#POSITIONAL[@]} -eq 4 ]] || _param_error "the following arguments are required: varname, value"
+        _cmd_set "${POSITIONAL[2]}" "${POSITIONAL[3]}" "$PROFILE_OPT" "$SSO_SESSION_OPT"
+        ;;
+    list-profiles)
+        _cmd_list_profiles
+        ;;
+    *)
+        _param_error "argument subcommand: Found invalid choice '${POSITIONAL[1]}'"
+        ;;
+esac
+exit 0

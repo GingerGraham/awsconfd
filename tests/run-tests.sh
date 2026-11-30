@@ -1442,6 +1442,84 @@ assert_exit "a local install without a checksum file still works" "0" "$rc"
 assert_contains "a local install without a checksum file warns" "$out" "WARNING"
 
 # =============================================================================
+section "tests/fake-aws matches the recorded AWS CLI behaviour (plan P0)"
+# =============================================================================
+# tests/fake-aws stands in for the AWS CLI so the suite never needs a real
+# one. These checks pin it to tests/fixtures/aws-cli-scenarios.golden, the
+# transcript recorded from the real CLI (dev/aws-cli-offload-notes.md).
+
+FAKE_AWS="${REPO_DIR}/tests/fake-aws"
+SCENARIOS="${REPO_DIR}/tests/aws-cli-scenarios.sh"
+GOLDEN="${REPO_DIR}/tests/fixtures/aws-cli-scenarios.golden"
+
+# make_fake_aws_bin <dir> - puts tests/fake-aws on <dir> as `aws`. Later
+# phases prepend <dir> to PATH to give awsconfd an AWS CLI.
+make_fake_aws_bin() {
+    local dir="$1"
+    mkdir -p "$dir"
+    ln -sf "$FAKE_AWS" "${dir}/aws"
+}
+
+setup_case "fake_aws_scenarios"
+transcript="$(bash "$SCENARIOS" "$FAKE_AWS" "${_case_dir}/work" 2>&1)"
+if [[ "$transcript" == "$(cat "$GOLDEN")" ]]; then
+    pass "fake-aws transcript matches the golden transcript from the real CLI"
+else
+    printf '%s\n' "$transcript" > "${_case_dir}/fake.txt"
+    fail "fake-aws transcript matches the golden transcript from the real CLI" \
+        "$(diff "$GOLDEN" "${_case_dir}/fake.txt" | head -20)"
+fi
+
+# The real CLI check is opt-in: AWS changes edge cases between releases, and
+# a developer's installed version shouldn't fail `make test`. Run it with
+# AWSCONFD_TEST_REAL_AWS=1 when re-recording or reviewing a new CLI release.
+if [[ ${AWSCONFD_TEST_REAL_AWS:-} == "1" ]] && command -v aws >/dev/null 2>&1; then
+    setup_case "real_aws_scenarios"
+    real_version="$(aws --version 2>&1)"
+    transcript="$(bash "$SCENARIOS" "$(command -v aws)" "${_case_dir}/work" 2>&1)"
+    if [[ "$transcript" == "$(cat "$GOLDEN")" ]]; then
+        pass "real AWS CLI matches the golden transcript (${real_version%% *})"
+    else
+        printf '%s\n' "$transcript" > "${_case_dir}/real.txt"
+        fail "real AWS CLI matches the golden transcript (${real_version%% *})" \
+            "$(diff "$GOLDEN" "${_case_dir}/real.txt" | head -20)"
+    fi
+else
+    printf '  [SKIP] real AWS CLI check (set AWSCONFD_TEST_REAL_AWS=1 with aws on PATH)\n'
+fi
+
+setup_case "fake_aws_controls"
+fake_bin="${_case_dir}/bin"
+make_fake_aws_bin "$fake_bin"
+out="$(PATH="${fake_bin}:${PATH}" aws --version)"; rc=$?
+assert_exit "fake aws --version exits 0" "0" "$rc"
+assert_contains "fake aws --version uses the real CLI's format" "$out" "aws-cli/2.42.7 "
+out="$(FAKE_AWS_VERSION=2.30.0 PATH="${fake_bin}:${PATH}" aws --version)"
+assert_contains "FAKE_AWS_VERSION sets the reported version" "$out" "aws-cli/2.30.0 "
+
+conf="${_case_dir}/sso.conf"
+: > "$conf"
+out="$(FAKE_AWS_VERSION=2.34.21 AWS_CONFIG_FILE="$conf" PATH="${fake_bin}:${PATH}" \
+    aws configure set sso_region eu-west-2 --sso-session corp 2>&1)"; rc=$?
+assert_exit "--sso-session is rejected below 2.34.22, as the real CLI does" "252" "$rc"
+assert_contains "--sso-session rejection names the option" "$out" "Unknown options: --sso-session"
+assert_eq "--sso-session rejection writes nothing" "" "$(cat "$conf")"
+FAKE_AWS_VERSION=2.34.22 AWS_CONFIG_FILE="$conf" PATH="${fake_bin}:${PATH}" \
+    aws configure set sso_region eu-west-2 --sso-session corp; rc=$?
+assert_exit "--sso-session is accepted from 2.34.22" "0" "$rc"
+assert_eq "--sso-session writes the sso-session section" \
+    "$(printf '[sso-session corp]\nsso_region = eu-west-2')" "$(cat "$conf")"
+
+log="${_case_dir}/aws.log"
+FAKE_AWS_LOG="$log" FAKE_AWS_EXIT=3 AWS_CONFIG_FILE="$conf" PATH="${fake_bin}:${PATH}" \
+    aws configure set region "eu west" --profile dev; rc=$?
+assert_exit "FAKE_AWS_EXIT sets the exit code" "3" "$rc"
+assert_eq "FAKE_AWS_LOG records the call with arguments quoted" \
+    "aws configure set region 'eu west' --profile dev" "$(cat "$log")"
+assert_eq "FAKE_AWS_EXIT writes nothing" \
+    "$(printf '[sso-session corp]\nsso_region = eu-west-2')" "$(cat "$conf")"
+
+# =============================================================================
 printf '\n=== Summary ===\n'
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 if [[ $FAIL -gt 0 ]]; then
