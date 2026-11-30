@@ -1,0 +1,81 @@
+name: Bug report
+description: Something awsconfd does is wrong or crashes
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: awsconfd version
+      description: Output of `awsconfd --version`.
+      placeholder: awsconfd version 0.3.0
+    validations:
+      required: true
+  - type: dropdown
+    id: install-method
+    attributes:
+      label: Install method
+      options:
+        - install.sh
+        - workbench
+        - from a clone
+    validations:
+      required: true
+  - type: input
+    id: workbench-version
+    attributes:
+      label: workbench-core version
+      description: Output of `wb version`. Leave empty if you don't use workbench.
+    validations:
+      required: false
+  - type: dropdown
+    id: os-family
+    attributes:
+      label: OS family
+      options:
+        - Fedora / RHEL family
+        - Debian / Ubuntu family
+        - Arch family
+        - SUSE family
+        - Other Linux
+        - macOS
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Distro and version
+      placeholder: Fedora 43
+    validations:
+      required: true
+  - type: dropdown
+    id: environment
+    attributes:
+      label: Environment
+      options:
+        - Directly on the OS
+        - Container
+        - WSL2
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you expected, and what you saw instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The commands you ran, in order. Redact account IDs and URLs you don't want public.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: Re-run the failing command with `--verbose` and paste the output. Redact anything sensitive.
+      render: shell
+    validations:
+      required: false
