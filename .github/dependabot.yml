@@ -1,0 +1,11 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      # One PR per core release instead of one per reusable workflow file.
+      workbench-core:
+        patterns:
+          - "GingerGraham/workbench-core/*"

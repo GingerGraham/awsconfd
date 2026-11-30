@@ -1,0 +1,9 @@
+# workbench.yml — awsconfd
+# awsconfd is a standalone tool (install.sh); this manifest only adds
+# workbench integration. Minimal for now: package 2 adds core_api and the
+# register: block (shell functions, completion, installer).
+version: 2
+branch: main
+
+info:
+  description: "Manage ~/.aws/config as a directory of numbered config.d fragments"

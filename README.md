@@ -41,6 +41,24 @@ The script downloads `awsconfd`, verifies its checksum against
 isn't touched without `--modify-path`. Read it before running it - that's
 the whole point of `curl | bash` being inspectable at the URL above.
 
+To have the installer add `~/.local/bin` to your `PATH` (appended to
+`~/.bashrc`, or `~/.zshrc` if there's no `.bashrc`), pass the flag through
+the pipe:
+
+```bash
+curl -fsSL https://github.com/GingerGraham/awsconfd/raw/main/install.sh | bash -s -- --modify-path
+```
+
+If `~/.local/bin` isn't on your `PATH` and you'd rather do it yourself:
+
+```bash
+export PATH="$PATH:$HOME/.local/bin"
+```
+
+Flags have environment-variable equivalents: `MODIFY_PATH=1` for
+`--modify-path`, plus `INSTALL_DIR`, `REPO` and `BRANCH`. `./install.sh --help`
+lists them.
+
 Or from a clone:
 
 ```bash
@@ -132,6 +150,11 @@ awsconfd --help
 | `hook bash \| zsh`                      | Print shell hook snippet for prompt-time stale checks              |
 | `self-update`                           | Placeholder command (not implemented yet)                          |
 | `uninstall [--purge]`                   | Uninstall watcher; optionally restore backup/purge state           |
+
+`--dry-run` shows what would change and writes nothing. It works with `build`,
+`apply`, `migrate`, `enable` and `disable`. Commands that can't preview
+(`init`, `add-sso`, `add-profile`, `watch`, `self-update`, `uninstall`, and
+`doctor --fix`) refuse it with exit code 2 and change nothing.
 
 ## How it works
 
@@ -359,7 +382,7 @@ repo doesn't have set up). Re-run `install.sh`, or `git pull` +
 
 ```bash
 make dev-setup
-bash tests/run-tests.sh
+make test
 ```
 
 Plain bash, no framework, no external dependencies. Every test runs against
@@ -370,6 +393,9 @@ available, otherwise `python3 -m pip --user`) and installs the repo's git
 hook so ShellCheck runs before each commit.
 
 `make dev-setup` is a convenience wrapper around that script for onboarding.
+It also installs a hook that checks `awsconfd.sha256` still matches
+`awsconfd`. After editing `awsconfd`, run `make hash` to regenerate it and
+commit both files together; `tests/check-checksum.sh` fails CI if they drift.
 
 ## See also
 

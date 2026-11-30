@@ -114,6 +114,7 @@ _trim() {
 # text (banner, messages), never for anything a machine parses.
 _display_path() {
     local p="$1"
+    # shellcheck disable=SC2088  # a literal "~/" is the intended display text
     case "$p" in
         "$HOME"/*) printf '~/%s\n' "${p#"$HOME"/}" ;;
         "$HOME") printf '~\n' ;;
@@ -149,6 +150,14 @@ _read_lines_into_array() {
     return 0
 }
 
+# True when a person can be asked: /dev/tty actually opens. `-r /dev/tty`
+# is not enough - the node exists, and is readable by mode, with no
+# controlling terminal at all (CI, cron, systemd), and opening it then fails
+# with ENXIO. Same probe workbench-core uses (its _wb_have_tty).
+_have_tty() {
+    { : </dev/tty; } 2>/dev/null
+}
+
 # Prompt on /dev/tty, never stdin (A8: `! -t 0` is the wrong test - under
 # `curl | bash` stdin is the pipe, but /dev/tty is live, which is the whole
 # point of the wizard working under a pipe).
@@ -165,7 +174,7 @@ _prompt_user() {
         return 2
     fi
 
-    if [[ ! -r /dev/tty ]]; then
+    if ! _have_tty; then
         if [[ -n $default ]]; then
             printf '%s\n' "$default"
             return 0
@@ -175,11 +184,12 @@ _prompt_user() {
         return 2
     fi
 
+    response=""
     if [[ -n $default ]]; then
-        read -r -p "${prompt} [${default}]: " response < /dev/tty
+        read -r -p "${prompt} [${default}]: " response < /dev/tty || response=""
         printf '%s\n' "${response:-$default}"
     else
-        read -r -p "${prompt}: " response < /dev/tty
+        read -r -p "${prompt}: " response < /dev/tty || response=""
         printf '%s\n' "$response"
     fi
     return 0
@@ -195,13 +205,13 @@ _confirm() {
     if [[ $NON_INTERACTIVE -eq 1 ]]; then
         return 1
     fi
-    if [[ ! -r /dev/tty ]]; then
+    if ! _have_tty; then
         return 1
     fi
 
-    local suffix="y/N" response
+    local suffix="y/N" response=""
     [[ $default_yes -eq 1 ]] && suffix="Y/n"
-    read -r -p "${prompt} [${suffix}]: " response < /dev/tty
+    read -r -p "${prompt} [${suffix}]: " response < /dev/tty || response=""
     if [[ -z $response ]]; then
         [[ $default_yes -eq 1 ]] && return 0 || return 1
     fi
@@ -370,8 +380,8 @@ _config_section_defined() {
     local want_type="$1" want_name="$2" f
     while IFS= read -r f; do
         [[ -z $f ]] && continue
-        local sec_type="" sec_name="" sec_file="" sec_line_no=""
-        while IFS='|' read -r sec_type sec_name sec_file sec_line_no; do
+        local sec_type="" sec_name=""
+        while IFS='|' read -r sec_type sec_name _ _; do
             [[ $sec_type == "$want_type" && $sec_name == "$want_name" ]] && return 0
         done < <(_parse_sections "$f")
     done < <(_discover_fragments "$AWSCONFD_CONFIG_DIR")
@@ -1223,7 +1233,6 @@ SCHEME_LO=()
 SCHEME_HI=()
 SCHEME_LABEL=()
 SCHEME_STRICT_DECLARED=0
-SCHEME_VERSION=""
 
 # _scheme_parse_range <spec> - sets RANGE_LO/RANGE_HI (zero-padded 2-digit
 # strings). Forms: NN (exact), Nx (decade), NN-MM (inclusive, NN<=MM).
@@ -1267,7 +1276,6 @@ _scheme_parse_range() {
 _scheme_load() {
     SCHEME_LO=(); SCHEME_HI=(); SCHEME_LABEL=()
     SCHEME_STRICT_DECLARED=0
-    SCHEME_VERSION=""
     [[ -f $SCHEME_FILE ]] || return 1
     local section="" line
     while IFS= read -r line || [[ -n $line ]]; do
@@ -1291,7 +1299,7 @@ _scheme_load() {
                             *) SCHEME_STRICT_DECLARED=0 ;;
                         esac
                         ;;
-                    version) SCHEME_VERSION="$val" ;;
+                    version) ;; # accepted, not used
                 esac
             elif [[ $section == "scheme" ]]; then
                 if _scheme_parse_range "$key"; then
@@ -1445,9 +1453,12 @@ _file_prefix_in_label_range() {
     _scheme_ranges_overlap "$prefix" "$prefix" "$lo" "$hi"
 }
 
-# _scheme_next_free <lo> <hi> - lowest unused two-digit prefix in [lo,hi]
-# given fragments currently in config.d. Prints "" (empty) and returns 1 if
-# full.
+# Prints the lowest free prefix in [lo, hi]. A prefix is taken when a
+# fragment on disk uses it, or when it's in the global SCHEME_PENDING_PREFIXES
+# array - prefixes already handed out earlier in the same run (migrate
+# places several files before renaming any, so disk alone isn't enough).
+# Returns 1 (printing nothing) when the range is full.
+SCHEME_PENDING_PREFIXES=()
 _scheme_next_free() {
     local lo="$1" hi="$2"
     local lo_n=$((10#$lo)) hi_n=$((10#$hi))
@@ -1467,6 +1478,14 @@ _scheme_next_free() {
                 "${pp}"-*) taken=1; break ;;
             esac
         done
+        if [[ $taken -eq 0 ]]; then
+            for u in ${SCHEME_PENDING_PREFIXES[@]+"${SCHEME_PENDING_PREFIXES[@]}"}; do
+                if [[ $u == "$pp" ]]; then
+                    taken=1
+                    break
+                fi
+            done
+        fi
         if [[ $taken -eq 0 ]]; then
             printf '%s\n' "$pp"
             return 0
@@ -1903,6 +1922,10 @@ cmd_doctor() {
             *) _err "doctor: unknown option $1"; return 2 ;;
         esac
     done
+    if [[ $fix_mode -eq 1 && $DRY_RUN -eq 1 ]]; then
+        _err "doctor: --fix with --dry-run isn't supported; run 'doctor' without --fix to see the findings"
+        return 2
+    fi
 
     if [[ ! -d $AWSCONFD_CONFIG_DIR ]]; then
         _err "config.d not found: $AWSCONFD_CONFIG_DIR"
@@ -2019,7 +2042,8 @@ _perms_to_octal() {
 # fragment's basename without the .disabled suffix (i.e. the "enabled"
 # form), by matching whatever is actually on disk.
 _resolve_fragment_name() {
-    local given="$1" base="$given"
+    local given="$1"
+    local base="$given"
     base="${base%.disabled}"
     base="${base%.conf}"
     local candidate
@@ -2060,8 +2084,12 @@ cmd_enable() {
     local enabled="${AWSCONFD_CONFIG_DIR}/${base}.conf"
     local disabled="${AWSCONFD_CONFIG_DIR}/${base}.conf.disabled"
     if [[ -f $disabled ]]; then
-        mv "$disabled" "$enabled"
-        _success "enabled: ${base}.conf"
+        if [[ $DRY_RUN -eq 1 ]]; then
+            _info "dry-run: would rename ${base}.conf.disabled -> ${base}.conf"
+        else
+            mv "$disabled" "$enabled"
+            _success "enabled: ${base}.conf"
+        fi
     else
         _info "already enabled: ${base}.conf"
     fi
@@ -2082,8 +2110,12 @@ cmd_disable() {
     local enabled="${AWSCONFD_CONFIG_DIR}/${base}.conf"
     local disabled="${AWSCONFD_CONFIG_DIR}/${base}.conf.disabled"
     if [[ -f $enabled ]]; then
-        mv "$enabled" "$disabled"
-        _success "disabled: ${base}.conf"
+        if [[ $DRY_RUN -eq 1 ]]; then
+            _info "dry-run: would rename ${base}.conf -> ${base}.conf.disabled"
+        else
+            mv "$enabled" "$disabled"
+            _success "disabled: ${base}.conf"
+        fi
     else
         _info "already disabled: ${base}.conf"
     fi
@@ -2611,7 +2643,7 @@ cmd_apply() {
 
     # --- Parse [awsconfd] / [awsconfd:scheme] / [awsconfd:layout] plus
     #     payload sections, in file order. ---
-    local ctl_version="" ctl_strict=""
+    local ctl_version=""
     local -a scheme_lines=()
     local -a layout_keys=() layout_vals=()
     local -a payload_headers=()
@@ -2621,7 +2653,7 @@ cmd_apply() {
     local -a SPEC_LINES=("${LINES[@]+"${LINES[@]}"}")
     local n=${#SPEC_LINES[@]}
     local i=1 section=""
-    local -a section_starts=() section_names=() section_kinds=()
+    local -a section_starts=() section_names=()
     while [[ $i -le $n ]]; do
         local line="${SPEC_LINES[$((i - 1))]}"
         if _is_header_line "$line"; then
@@ -2651,7 +2683,6 @@ cmd_apply() {
                         local k v
                         k="$(_trim "${BASH_REMATCH[1]}")"; v="$(_trim "${BASH_REMATCH[2]}")"
                         [[ $k == "version" ]] && ctl_version="$v"
-                        [[ $k == "strict" ]] && ctl_strict="$v"
                     fi
                     j=$((j + 1))
                 done
@@ -2777,9 +2808,7 @@ cmd_apply() {
             target=""
         fi
 
-        local inferred=0
         if [[ -z $target ]]; then
-            inferred=1
             local label
             label="$(_spec_infer_label_for_type "$ptype")"
             [[ $header == "default" ]] && label="defaults"
@@ -3329,6 +3358,9 @@ cmd_migrate() {
             *) _err "migrate: unknown option $1"; return 2 ;;
         esac
     done
+    # --dry-run is a global flag: _extract_globals consumes it before this
+    # function sees its arguments, so the case above never matches it.
+    [[ $DRY_RUN -eq 1 ]] && check_only=1
 
     [[ -d $AWSCONFD_CONFIG_DIR ]] || { _err "config.d not found; run '${PROG} init' first"; return 1; }
 
@@ -3388,6 +3420,7 @@ cmd_migrate() {
     done < <(_discover_fragments "$AWSCONFD_CONFIG_DIR")
 
     local -a srcs=() dsts=()
+    SCHEME_PENDING_PREFIXES=()
     for f in ${legacy_files[@]+"${legacy_files[@]}"}; do
         local dest=""
         if dest="$(_migrate_target_for_reserved_fragment "$f" 2>/dev/null)"; then
@@ -3419,8 +3452,16 @@ cmd_migrate() {
                 _err "migrate: target already exists: ${dest}"
                 return 1
             fi
+            local queued
+            for queued in ${dsts[@]+"${dsts[@]}"}; do
+                if [[ $queued == "${AWSCONFD_CONFIG_DIR}/${dest}" ]]; then
+                    _err "migrate: two fragments would both become ${dest}"
+                    return 1
+                fi
+            done
             srcs+=("$f")
             dsts+=("${AWSCONFD_CONFIG_DIR}/${dest}")
+            SCHEME_PENDING_PREFIXES+=("${dest%%-*}")
         fi
     done
 
@@ -3579,7 +3620,9 @@ GLOBAL OPTIONS
     -q, --quiet           Suppress informational output
     -v, --verbose         Show extra diagnostic detail
     -y, --yes             Assume yes to confirmations
-        --dry-run         Show what would change; write nothing
+        --dry-run         Show what would change and write nothing (build, apply,
+                          migrate, enable, disable). Other commands that write
+                          refuse it.
         --strict          Enforce the numbering scheme in scheme.conf
         --config-dir DIR  Override ~/.aws/config.d
         --config-file F   Override ~/.aws/config
@@ -3707,6 +3750,15 @@ main() {
     local -a cmdargs=()
     if [[ ${#_GLOBAL_RESIDUE[@]} -gt 1 ]]; then
         cmdargs=("${_GLOBAL_RESIDUE[@]:1}")
+    fi
+
+    if [[ $DRY_RUN -eq 1 ]]; then
+        case "$cmd" in
+            init|add-sso|add-profile|watch|self-update|uninstall)
+                _err "${cmd}: --dry-run isn't supported for this command; nothing was changed"
+                return 2
+                ;;
+        esac
     fi
 
     case "$cmd" in

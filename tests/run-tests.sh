@@ -1063,6 +1063,211 @@ assert_contains "ambiguous shorthand disable lists 20-a" "$amb_err" "20-a"
 assert_contains "ambiguous shorthand disable lists 200-b" "$amb_err" "200-b"
 
 # =============================================================================
+section "--dry-run contract: preview or refuse, never write"
+# =============================================================================
+
+# Recursive listing plus a checksum of every file under $1. cksum is in POSIX
+# and on stock macOS, unlike sha256sum.
+tree_snapshot() {
+    local root="$1" f
+    (
+        cd "$root" || exit 1
+        find . | LC_ALL=C sort | while IFS= read -r f; do
+            if [[ -f $f ]]; then
+                printf '%s %s\n' "$f" "$(cksum < "$f")"
+            else
+                printf '%s\n' "$f"
+            fi
+        done
+    )
+}
+
+# Writes the legacy 2-digit tree used by the migrate tests into $CONFIG_D.
+# $1 = number of 2x personal fragments (1-3).
+make_legacy_tree() {
+    local personal_count="${1:-1}"
+    mkdir -p "$CONFIG_D" "$XDG_CONFIG_HOME/awsconfd"
+    cat > "$XDG_CONFIG_HOME/awsconfd/scheme.conf" << 'EOF'
+[awsconfd]
+version = 1
+strict  = false
+
+[scheme]
+00 = defaults
+10 = sso-sessions
+2x = personal
+99 = imported
+EOF
+    cat > "$CONFIG_D/00-defaults.conf" << 'EOF'
+[default]
+output = json
+EOF
+    cat > "$CONFIG_D/10-sso.conf" << 'EOF'
+[sso-session personal]
+sso_start_url = https://d-1.awsapps.com/start
+sso_region = eu-west-2
+EOF
+    local names=(admin readonly audit) i=0
+    while [[ $i -lt $personal_count ]]; do
+        cat > "$CONFIG_D/2${i}-personal-${names[$i]}.conf" << EOF
+[profile personal-${names[$i]}]
+sso_session = personal
+sso_account_id = 11112222333${i}
+sso_role_name = Role${i}
+region = eu-west-2
+EOF
+        i=$((i + 1))
+    done
+}
+
+setup_case "dry_run_migrate_writes_nothing"
+make_legacy_tree 2
+before="$(tree_snapshot "$_case_home")"
+out="$("$BIN" migrate --dry-run --yes 2>&1)"; rc=$?
+after="$(tree_snapshot "$_case_home")"
+assert_exit "migrate --dry-run --yes exits 0" "0" "$rc"
+assert_eq "migrate --dry-run --yes changes no file" "$before" "$after"
+assert_contains "migrate --dry-run --yes prints RENAME" "$out" "RENAME 00-defaults.conf -> 000-defaults.conf"
+assert_contains "migrate --dry-run --yes prints REWRITE scheme.conf" "$out" "REWRITE scheme.conf"
+out="$("$BIN" --dry-run migrate 2>&1)"; rc=$?
+after="$(tree_snapshot "$_case_home")"
+assert_eq "--dry-run before the command changes no file either" "$before" "$after"
+
+setup_case "dry_run_refusals"
+"$BIN" init -y >/dev/null 2>&1
+before="$(tree_snapshot "$_case_home")"
+for refused in "init" "add-sso" "add-profile" "watch --install" "uninstall" "self-update"; do
+    # shellcheck disable=SC2086  # word splitting of the command and its flag is intended
+    out="$("$BIN" $refused --dry-run 2>&1)"; rc=$?
+    after="$(tree_snapshot "$_case_home")"
+    assert_exit "${refused} --dry-run exits 2" "2" "$rc"
+    assert_contains "${refused} --dry-run says it is unsupported" "$out" "isn't supported"
+    assert_eq "${refused} --dry-run leaves the tree byte-for-byte unchanged" "$before" "$after"
+done
+
+setup_case "dry_run_enable_disable"
+"$BIN" init -y >/dev/null 2>&1
+cat > "$CONFIG_D/200-a.conf" << 'EOF'
+[profile a]
+region = eu-west-2
+EOF
+"$BIN" build >/dev/null 2>&1
+before="$(tree_snapshot "$_case_home")"
+out="$("$BIN" disable 200-a --dry-run 2>&1)"; rc=$?
+after="$(tree_snapshot "$_case_home")"
+assert_exit "disable --dry-run exits 0" "0" "$rc"
+assert_contains "disable --dry-run says would rename" "$out" "would rename 200-a.conf -> 200-a.conf.disabled"
+assert_eq "disable --dry-run leaves fragment and ~/.aws/config unchanged" "$before" "$after"
+"$BIN" disable 200-a >/dev/null 2>&1
+before="$(tree_snapshot "$_case_home")"
+out="$("$BIN" enable 200-a --dry-run 2>&1)"; rc=$?
+after="$(tree_snapshot "$_case_home")"
+assert_exit "enable --dry-run exits 0" "0" "$rc"
+assert_contains "enable --dry-run says would rename" "$out" "would rename 200-a.conf.disabled -> 200-a.conf"
+assert_eq "enable --dry-run leaves fragment and ~/.aws/config unchanged" "$before" "$after"
+
+setup_case "dry_run_doctor_fix"
+"$BIN" init -y >/dev/null 2>&1
+printf '[profile nonl]\nregion = eu-west-2' > "$CONFIG_D/200-nonl.conf"
+before="$(tree_snapshot "$_case_home")"
+out="$("$BIN" doctor --fix --dry-run 2>&1)"; rc=$?
+after="$(tree_snapshot "$_case_home")"
+assert_exit "doctor --fix --dry-run exits 2" "2" "$rc"
+assert_eq "doctor --fix --dry-run changes nothing" "$before" "$after"
+"$BIN" doctor --dry-run >/dev/null 2>&1
+after="$(tree_snapshot "$_case_home")"
+assert_eq "doctor --dry-run (read-only) changes nothing" "$before" "$after"
+
+# =============================================================================
+section "migrate numbering inside one range (queued targets count as taken)"
+# =============================================================================
+
+setup_case "migrate_three_in_one_range"
+make_legacy_tree 3
+"$BIN" migrate --yes >/dev/null 2>&1; rc=$?
+assert_exit "migrate of a three-file range exits 0" "0" "$rc"
+assert_true "20 -> 200" "$([[ -f "$CONFIG_D/200-personal-admin.conf" ]] && echo 0 || echo 1)"
+assert_true "21 -> 201" "$([[ -f "$CONFIG_D/201-personal-readonly.conf" ]] && echo 0 || echo 1)"
+assert_true "22 -> 202" "$([[ -f "$CONFIG_D/202-personal-audit.conf" ]] && echo 0 || echo 1)"
+
+# =============================================================================
+section "no controlling terminal"
+# =============================================================================
+
+if command -v setsid >/dev/null 2>&1 && setsid -w true 2>/dev/null; then
+    setup_case "no_tty_prompt"
+    "$BIN" init -y >/dev/null 2>&1
+    out="$(setsid -w "$BIN" add-sso </dev/null 2>&1)"; rc=$?
+    assert_exit "add-sso with no terminal and no default exits 2" "2" "$rc"
+    assert_contains "add-sso with no terminal explains itself" "$out" "no controlling terminal"
+    case "$out" in
+        *"unbound variable"*) fail "no terminal does not abort with 'unbound variable'" "$out" ;;
+        *) pass "no terminal does not abort with 'unbound variable'" ;;
+    esac
+
+    setup_case "no_tty_confirm"
+    make_legacy_tree 1
+    before="$(tree_snapshot "$_case_home")"
+    out="$(setsid -w "$BIN" migrate </dev/null 2>&1)"; rc=$?
+    after="$(tree_snapshot "$_case_home")"
+    case "$out" in
+        *"unbound variable"*) fail "confirm with no terminal does not abort with 'unbound variable'" "$out" ;;
+        *) pass "confirm with no terminal does not abort with 'unbound variable'" ;;
+    esac
+    assert_eq "migrate without --yes and no terminal declines and changes nothing" "$before" "$after"
+else
+    printf '  [SKIP] no controlling terminal tests: setsid is not available here (stock macOS)\n'
+fi
+
+# =============================================================================
+section "install.sh flags and PATH handling"
+# =============================================================================
+
+INSTALLER="${REPO_DIR}/install.sh"
+
+setup_case "installer_help_and_unknown"
+out="$(bash "$INSTALLER" --help 2>&1)"; rc=$?
+assert_exit "install.sh --help exits 0" "0" "$rc"
+assert_contains "install.sh --help documents --local" "$out" "--local"
+assert_contains "install.sh --help documents --modify-path" "$out" "--modify-path"
+out="$(INSTALL_DIR="${_case_dir}/bin" bash "$INSTALLER" --bogus 2>&1)"; rc=$?
+assert_exit "install.sh unknown flag exits 2" "2" "$rc"
+assert_true "install.sh unknown flag installs nothing" "$([[ ! -e "${_case_dir}/bin/awsconfd" ]] && echo 0 || echo 1)"
+
+setup_case "installer_local_modify_path"
+printf '# test rc\n' > "${_case_home}/.bashrc"
+inst_dir="${_case_dir}/bin"
+out="$(PATH="/usr/bin:/bin" INSTALL_DIR="$inst_dir" bash "$INSTALLER" --local --modify-path 2>&1)"; rc=$?
+assert_exit "install.sh --local --modify-path exits 0" "0" "$rc"
+assert_true "install.sh --local installs an executable" "$([[ -x "${inst_dir}/awsconfd" ]] && echo 0 || echo 1)"
+assert_contains "install.sh prints the append hint" "$out" 'export PATH="$PATH:'"${inst_dir}"'"'
+assert_contains "install.sh --modify-path appends to .bashrc" "$(cat "${_case_home}/.bashrc")" 'export PATH="$PATH:'"${inst_dir}"'"'
+case "$(cat "${_case_home}/.bashrc")" in
+    *"PATH=\"${inst_dir}:"*) fail "install.sh never prepends to PATH" ;;
+    *) pass "install.sh never prepends to PATH" ;;
+esac
+
+setup_case "installer_path_exact_match"
+inst_dir="${_case_dir}/bin"
+# A longer entry that merely contains the install dir as a substring must not
+# count as "already on PATH".
+out="$(PATH="/usr/bin:/bin:${inst_dir}-extra" INSTALL_DIR="$inst_dir" bash "$INSTALLER" --local 2>&1)"
+assert_contains "substring PATH entry does not count as on PATH" "$out" "is not in your PATH"
+out="$(PATH="/usr/bin:/bin:${inst_dir}" INSTALL_DIR="$inst_dir" bash "$INSTALLER" --local 2>&1)"
+case "$out" in
+    *"is not in your PATH"*) fail "exact PATH entry counts as on PATH" ;;
+    *) pass "exact PATH entry counts as on PATH" ;;
+esac
+
+setup_case "installer_local_requires_checkout"
+# Copy only install.sh somewhere with no awsconfd beside it.
+mkdir -p "${_case_dir}/lonely"
+cp "$INSTALLER" "${_case_dir}/lonely/install.sh"
+out="$(INSTALL_DIR="${_case_dir}/bin" bash "${_case_dir}/lonely/install.sh" --local 2>&1)"; rc=$?
+assert_exit "install.sh --local without a checkout exits 1" "1" "$rc"
+assert_contains "install.sh --local without a checkout explains why" "$out" "--local needs a checkout"
+
+# =============================================================================
 printf '\n=== Summary ===\n'
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 if [[ $FAIL -gt 0 ]]; then
