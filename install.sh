@@ -9,6 +9,9 @@ REPO="${REPO:-https://github.com/GingerGraham/awsconfd}"
 BRANCH="${BRANCH:-main}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 MODIFY_PATH="${MODIFY_PATH:-0}"
+REQUIRE_LOCAL=0
+# Global so the EXIT trap can still see it after main() has returned.
+tmpdir=""
 
 # Detect which hash tool to use
 if command -v sha256sum >/dev/null 2>&1; then
@@ -20,7 +23,40 @@ else
     exit 1
 fi
 
+usage() {
+    cat <<'USAGE'
+Usage: install.sh [--local] [--modify-path] [-h|--help]
+
+  --local        Install from the checkout this script sits in. Fails if
+                 there is no awsconfd next to install.sh.
+  --modify-path  If the install directory is not on PATH, append it to
+                 ~/.bashrc (or ~/.zshrc). Same as MODIFY_PATH=1.
+  -h, --help     Show this help.
+
+Environment variables:
+  REPO          Repository URL (default: https://github.com/GingerGraham/awsconfd)
+  BRANCH        Branch to download from (default: main)
+  INSTALL_DIR   Install directory (default: ~/.local/bin)
+  MODIFY_PATH   Set to 1 for the same effect as --modify-path
+
+When piping from curl, pass flags with: curl -fsSL <url> | bash -s -- --modify-path
+USAGE
+}
+
 main() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --local) REQUIRE_LOCAL=1; shift ;;
+            --modify-path) MODIFY_PATH=1; shift ;;
+            -h|--help) usage; return 0 ;;
+            *)
+                echo "ERROR: unknown option: $1" >&2
+                usage >&2
+                return 2
+                ;;
+        esac
+    done
+
     echo "awsconfd installer"
     echo "Installer version: $INSTALLER_VERSION"
     echo "Repository: $REPO"
@@ -33,9 +69,8 @@ main() {
 
     # Stage source files in a temp directory. Prefer local checkout source
     # when this installer is run from a cloned repo; otherwise download.
-    local tmpdir
     tmpdir=$(mktemp -d)
-    trap "rm -rf '$tmpdir'" EXIT
+    trap 'rm -rf "${tmpdir:-}"' EXIT
 
     local source_mode="remote"
     local source_desc=""
@@ -54,6 +89,12 @@ main() {
                 cp "$installer_dir/awsconfd.sha256" "$source_checksum"
             fi
         fi
+    fi
+
+    if [[ $REQUIRE_LOCAL -eq 1 && "$source_mode" != "local" ]]; then
+        echo "ERROR: --local needs a checkout: no awsconfd found next to install.sh" >&2
+        echo "  Run ./install.sh --local from a clone of the repository." >&2
+        exit 1
     fi
 
     local script_url="${REPO//.git/}/raw/$BRANCH/awsconfd"
@@ -142,19 +183,25 @@ main() {
     echo ""
 
     # Check if INSTALL_DIR is in PATH
-    if ! echo "$PATH" | grep -q "$INSTALL_DIR"; then
+    # Exact match on a whole PATH entry, not a substring.
+    local on_path=0
+    case ":${PATH}:" in
+        *":${INSTALL_DIR}:"*) on_path=1 ;;
+    esac
+    if [[ $on_path -eq 0 ]]; then
         echo "NOTE: $INSTALL_DIR is not in your PATH"
         echo ""
         echo "Add it to your shell config:"
-        echo "  export PATH=\"$INSTALL_DIR:\$PATH\""
+        echo "  export PATH=\"\$PATH:$INSTALL_DIR\""
         echo ""
         if [[ ${MODIFY_PATH:-0} == "1" ]]; then
-            local shell_rc
+            # Appended, never prepended: a directory any user-level installer
+            # can write to must not sit ahead of /usr/bin.
             if [[ -f $HOME/.bashrc ]]; then
-                echo "export PATH=\"$INSTALL_DIR:\$PATH\"" >> "$HOME/.bashrc"
+                echo "export PATH=\"\$PATH:$INSTALL_DIR\"" >> "$HOME/.bashrc"
                 echo "Added to ~/.bashrc"
             elif [[ -f $HOME/.zshrc ]]; then
-                echo "export PATH=\"$INSTALL_DIR:\$PATH\"" >> "$HOME/.zshrc"
+                echo "export PATH=\"\$PATH:$INSTALL_DIR\"" >> "$HOME/.zshrc"
                 echo "Added to ~/.zshrc"
             fi
         fi
