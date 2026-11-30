@@ -39,8 +39,9 @@ Environment variables:
   INSTALL_DIR   Install directory (default: ~/.local/bin)
   MODIFY_PATH   Set to 1 for the same effect as --modify-path
 
-When piping from curl, pass flags with: curl -fsSL <url> | bash -s -- --modify-path
 USAGE
+    # Outside the heredoc so the scanner marker isn't printed by --help.
+    echo "When piping from curl, pass flags with: curl -fsSL <url> | bash -s -- --modify-path" # pattern-scan:ignore -- help text for the documented curl|bash install; printed, never executed
 }
 
 main() {
