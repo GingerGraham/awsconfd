@@ -23,6 +23,12 @@ Commit `awsconfd` and `awsconfd.sha256` together. `tests/check-checksum.sh`
 fails CI when they differ. Tests run against a throwaway `HOME`, never your
 real `~/.aws`.
 
+Tests never need the AWS CLI. Anything that calls `aws` uses
+`tests/fake-aws`, which reproduces the real CLI's config edits; see
+`dev/aws-cli-offload-notes.md`. To check a newly released CLI against the
+recorded behaviour, run `AWSCONFD_TEST_REAL_AWS=1 make test` with it on
+`PATH`.
+
 ## Commits and pull requests
 
 Every commit and every PR title is a [Conventional Commit](https://www.conventionalcommits.org/):

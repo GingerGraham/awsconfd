@@ -1,0 +1,485 @@
+# aws-cli-scenarios transcript
+
+## 1. new profile appended to a file that lacks it
+$ aws configure set region us-east-1 --profile dev
+exit: 0
+  config:
+    |# header comment
+    |; semicolon comment
+    |
+    |[profile keep]
+    |# comment inside section
+    |region = eu-west-2
+    |s3 =
+    |    max_concurrent_requests = 20
+    |    addressing_style = path
+    |output = json
+    |
+    |[sso-session other]
+    |sso_region = eu-west-2
+    |[profile dev]
+    |region = us-east-1
+  credentials: (absent)
+
+## 2. existing key replaced in place
+$ aws configure set output text --profile keep
+exit: 0
+  config:
+    |# header comment
+    |; semicolon comment
+    |
+    |[profile keep]
+    |# comment inside section
+    |region = eu-west-2
+    |s3 =
+    |    max_concurrent_requests = 20
+    |    addressing_style = path
+    |output = text
+    |
+    |[sso-session other]
+    |sso_region = eu-west-2
+  credentials: (absent)
+
+## 3. new key goes after the last key line of the section
+$ aws configure set cli_pager '' --profile keep
+exit: 0
+  config:
+    |# header comment
+    |; semicolon comment
+    |
+    |[profile keep]
+    |# comment inside section
+    |region = eu-west-2
+    |s3 =
+    |    max_concurrent_requests = 20
+    |    addressing_style = path
+    |output = json
+    |cli_pager = 
+    |
+    |[sso-session other]
+    |sso_region = eu-west-2
+  credentials: (absent)
+
+## 4. nested key updated inside its block
+$ aws configure set s3.addressing_style virtual --profile keep
+exit: 0
+  config:
+    |# header comment
+    |; semicolon comment
+    |
+    |[profile keep]
+    |# comment inside section
+    |region = eu-west-2
+    |s3 =
+    |    max_concurrent_requests = 20
+    |    addressing_style = virtual
+    |output = json
+    |
+    |[sso-session other]
+    |sso_region = eu-west-2
+  credentials: (absent)
+
+## 5. new nested block added to a section
+$ aws configure set s3.max_concurrent_requests 20 --profile dev
+exit: 0
+  config:
+    |[profile dev]
+    |region = a
+    |s3 =
+    |    max_concurrent_requests = 20
+    |
+    |[profile other]
+    |region = b
+  credentials: (absent)
+
+## 6. new nested key after a block that ends in a blank line
+$ aws configure set s3.addressing_style path --profile dev
+exit: 0
+  config:
+    |[profile dev]
+    |region = a
+    |s3 =
+    |    max_concurrent_requests = 20
+    |
+    |    addressing_style = path
+    |[profile other]
+    |region = b
+  credentials: (absent)
+
+## 7. --sso-session creates the sso-session section
+$ aws configure set sso_start_url https://d-1.awsapps.com/start --sso-session corp
+exit: 0
+  config:
+    |# header comment
+    |; semicolon comment
+    |
+    |[profile keep]
+    |# comment inside section
+    |region = eu-west-2
+    |s3 =
+    |    max_concurrent_requests = 20
+    |    addressing_style = path
+    |output = json
+    |
+    |[sso-session other]
+    |sso_region = eu-west-2
+    |[sso-session corp]
+    |sso_start_url = https://d-1.awsapps.com/start
+  credentials: (absent)
+
+## 8. --sso-session updates an existing sso-session
+$ aws configure set sso_start_url https://d-2.awsapps.com/start --sso-session other
+exit: 0
+  config:
+    |# header comment
+    |; semicolon comment
+    |
+    |[profile keep]
+    |# comment inside section
+    |region = eu-west-2
+    |s3 =
+    |    max_concurrent_requests = 20
+    |    addressing_style = path
+    |output = json
+    |
+    |[sso-session other]
+    |sso_region = eu-west-2
+    |sso_start_url = https://d-2.awsapps.com/start
+  credentials: (absent)
+
+## 9. new section when the file has no final newline
+$ aws configure set output json --profile dev
+exit: 0
+  config:
+    |[profile a]
+    |region = 1
+    |[profile dev]
+    |output = json
+  credentials: (absent)
+
+## 10. new key when the file has no final newline
+$ aws configure set output json --profile a
+exit: 0
+  config:
+    |[profile a]
+    |region = 1
+    |output = json
+  credentials: (absent)
+
+## 11. missing config file is created
+$ aws configure set region eu-west-2 --profile dev
+exit: 0
+  config:
+    |[profile dev]
+    |region = eu-west-2
+  credentials: (absent)
+
+## 12. aws_access_key_id goes to the credentials file
+$ aws configure set aws_access_key_id AKIDEXAMPLE --profile dev
+exit: 0
+  config:
+    |[profile dev]
+    |region = a
+  credentials:
+    |[dev]
+    |aws_access_key_id = AKIDEXAMPLE
+
+## 13. aws_secret_access_key goes to the credentials file
+$ aws configure set aws_secret_access_key SECRET --profile dev
+exit: 0
+  config:
+    (empty)
+  credentials:
+    |[dev]
+    |aws_secret_access_key = SECRET
+
+## 14. aws_session_token goes to the credentials file
+$ aws configure set aws_session_token TOKEN --profile dev
+exit: 0
+  config:
+    (empty)
+  credentials:
+    |[dev]
+    |aws_session_token = TOKEN
+
+## 15. aws_security_token goes to the credentials file
+$ aws configure set aws_security_token TOKEN --profile dev
+exit: 0
+  config:
+    (empty)
+  credentials:
+    |[dev]
+    |aws_security_token = TOKEN
+
+## 16. dotted profile form also goes to the credentials file
+$ aws configure set profile.dev.aws_access_key_id AKIDEXAMPLE
+exit: 0
+  config:
+    (empty)
+  credentials:
+    |[dev]
+    |aws_access_key_id = AKIDEXAMPLE
+
+## 17. a credential key with --sso-session stays in config
+$ aws configure set aws_access_key_id AKIDEXAMPLE --sso-session corp
+exit: 0
+  config:
+    |[sso-session corp]
+    |aws_access_key_id = AKIDEXAMPLE
+  credentials: (absent)
+
+## 18. profile name p: written as a bare [p] section
+$ aws configure set region eu-west-2 --profile p
+exit: 0
+  config:
+    |[p]
+    |region = eu-west-2
+  credentials: (absent)
+
+## 19. profile name in: written as a bare [in] section
+$ aws configure set region eu-west-2 --profile in
+exit: 0
+  config:
+    |[in]
+    |region = eu-west-2
+  credentials: (absent)
+
+## 20. profile name plugins: written as a bare [plugins] section
+$ aws configure set region eu-west-2 --profile plugins
+exit: 0
+  config:
+    |[plugins]
+    |region = eu-west-2
+  credentials: (absent)
+
+## 21. profile name pre: written normally
+$ aws configure set region eu-west-2 --profile pre
+exit: 0
+  config:
+    |[profile pre]
+    |region = eu-west-2
+  credentials: (absent)
+
+## 22. --profile default writes [default], not [profile default]
+$ aws configure set region a --profile default
+exit: 0
+  config:
+    |[profile default]
+    |region = z
+    |[default]
+    |region = a
+  credentials: (absent)
+
+## 23. dotted default form
+$ aws configure set default.region eu-west-2
+exit: 0
+  config:
+    |[default]
+    |region = eu-west-2
+  credentials: (absent)
+
+## 24. dotted profile form
+$ aws configure set profile.dev.region eu-west-2
+exit: 0
+  config:
+    |[profile dev]
+    |region = eu-west-2
+  credentials: (absent)
+
+## 25. value containing spaces and an equals sign
+$ aws configure set credential_process '/usr/bin/helper --mode=x arg' --profile dev
+exit: 0
+  config:
+    |[profile dev]
+    |credential_process = /usr/bin/helper --mode=x arg
+  credentials: (absent)
+
+## 26. empty value is written as key = (nothing)
+$ aws configure set region '' --profile dev
+exit: 0
+  config:
+    |[profile dev]
+    |region = 
+  credentials: (absent)
+
+## 27. padded alignment is lost on the replaced line only
+$ aws configure set region b --profile dev
+exit: 0
+  config:
+    |[profile dev]
+    |sso_session    = corp
+    |region = b
+  credentials: (absent)
+
+## 28. inline comment on a replaced line is lost, comment lines stay
+$ aws configure set region b --profile dev
+exit: 0
+  config:
+    |[profile dev]
+    |region = b
+    |# keep me
+    |output = json # trailing
+  credentials: (absent)
+
+## 29. key match is case-sensitive: Region and region both end up present
+$ aws configure set region b --profile dev
+exit: 0
+  config:
+    |[profile dev]
+    |Region = a
+    |region = b
+  credentials: (absent)
+
+## 30. a duplicate section makes the file unparseable: nothing is written
+$ aws configure set region b --profile dev
+exit: 255
+  config:
+    |[profile dev]
+    |region = a
+    |
+    |[profile dev]
+    |output = json
+  credentials: (absent)
+
+## 31. profile name with a space is single-quoted
+$ aws configure set region eu-west-2 --profile 'my prof'
+exit: 0
+  config:
+    |[profile 'my prof']
+    |region = eu-west-2
+  credentials: (absent)
+
+## 32. sso_session defined in another file does not matter
+$ aws configure set region eu-west-1 --profile dev
+exit: 0
+  config:
+    |[profile dev]
+    |sso_session = elsewhere
+    |sso_account_id = 111122223333
+    |sso_role_name = Admin
+    |region = eu-west-1
+  credentials: (absent)
+
+## 33. no unset subcommand
+$ aws configure unset region --profile dev
+exit: 252
+  config:
+    |[profile dev]
+    |region = a
+  credentials: (absent)
+
+## 34. new key at end of file goes two lines after the last key line
+$ aws configure set output json --profile dev
+exit: 0
+  config:
+    |[profile dev]
+    |region = a
+    |
+    |output = json
+    |# trailing comment
+    |# another
+  credentials: (absent)
+
+## 35. a commented-out key line counts as the last key line
+$ aws configure set cli_pager x --profile dev
+exit: 0
+  config:
+    |[profile dev]
+    |region = a
+    |# output = text
+    |cli_pager = x
+    |
+    |[profile other]
+    |region = b
+  credentials: (absent)
+
+## 36. an indented header is not matched, so a second section is appended
+$ aws configure set output json --profile dev
+exit: 0
+  config:
+    |  [profile dev]
+    |  region = a
+    |[profile dev]
+    |output = json
+  credentials: (absent)
+
+## 37. an indented key is matched and loses its indent
+$ aws configure set region b --profile dev
+exit: 0
+  config:
+    |[profile dev]
+    |region = b
+  credentials: (absent)
+
+## 38. AWS_PROFILE picks the section when --profile is absent
+$ aws configure set output json
+with AWS_PROFILE=dev
+exit: 0
+  config:
+    |[profile dev]
+    |region = a
+    |output = json
+  credentials: (absent)
+
+## 39. --profile wins over AWS_PROFILE
+$ aws configure set output json --profile dev
+with AWS_PROFILE=other
+exit: 0
+  config:
+    |[profile dev]
+    |region = a
+    |output = json
+  credentials: (absent)
+
+## 40. list-profiles adds credentials-only profiles after config ones
+$ aws configure list-profiles
+exit: 0
+  stdout:
+    |a
+    |default
+    |credonly
+  config:
+    |[profile a]
+    |region = 1
+    |[default]
+    |region = 2
+  credentials:
+    |[credonly]
+    |aws_access_key_id = AKIDEXAMPLE
+    |[a]
+    |aws_access_key_id = AKIDEXAMPLE
+
+## 41. list-profiles: which sections count as profiles
+$ aws configure list-profiles
+exit: 0
+  stdout:
+    |a
+    |d e
+    |default
+  config:
+    |[profile a]
+    |region = 1
+    |[sso-session corp]
+    |sso_region = x
+    |[p]
+    |region = 2
+    |[profile b c]
+    |region = 3
+    |[profile 'd e']
+    |region = 4
+    |[services s]
+    |x = 1
+    |[default]
+    |region = 5
+  credentials: (absent)
+
+## 42. list-profiles on an unparseable file
+$ aws configure list-profiles
+exit: 255
+  config:
+    |[profile a]
+    |region = 1
+    |
+    |[profile a]
+    |region = 2
+  credentials: (absent)
