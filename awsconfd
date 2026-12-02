@@ -3346,11 +3346,20 @@ _awsconfd_stale() {
         [[ $f -nt $c ]] && return 0
     done
     # Edited outside awsconfd (aws configure, aws login, Granted) since the
-    # last build: let build report the drift, once per distinct edit.
+    # last build: let build report the drift, once per distinct edit. Only
+    # for a file that still carries the banner (read with builtins, no
+    # fork): a hand-written replacement is not drift, and a build here
+    # would overwrite it.
     local s="${XDG_CONFIG_HOME:-$HOME/.config}/awsconfd"
     if [[ -f $s/last-build.conf && $c -nt $s/.last-build ]]; then
-        [[ -f $s/.drift-notified ]] || return 0
-        [[ $c -nt $s/.drift-notified ]] && return 0
+        local line n=0
+        while [[ $n -lt 20 ]] && IFS= read -r line; do
+            n=$((n + 1))
+            [[ $line == "# awsconfd-generated: v1" ]] || continue
+            [[ -f $s/.drift-notified ]] || return 0
+            [[ $c -nt $s/.drift-notified ]] && return 0
+            break
+        done < "$c"
     fi
     return 1
 }
@@ -3378,11 +3387,20 @@ _awsconfd_stale() {
         [[ $f -nt $c ]] && return 0
     done
     # Edited outside awsconfd (aws configure, aws login, Granted) since the
-    # last build: let build report the drift, once per distinct edit.
+    # last build: let build report the drift, once per distinct edit. Only
+    # for a file that still carries the banner (read with builtins, no
+    # fork): a hand-written replacement is not drift, and a build here
+    # would overwrite it.
     local s="${XDG_CONFIG_HOME:-$HOME/.config}/awsconfd"
     if [[ -f $s/last-build.conf && $c -nt $s/.last-build ]]; then
-        [[ -f $s/.drift-notified ]] || return 0
-        [[ $c -nt $s/.drift-notified ]] && return 0
+        local line n=0
+        while [[ $n -lt 20 ]] && IFS= read -r line; do
+            n=$((n + 1))
+            [[ $line == "# awsconfd-generated: v1" ]] || continue
+            [[ -f $s/.drift-notified ]] || return 0
+            [[ $c -nt $s/.drift-notified ]] && return 0
+            break
+        done < "$c"
     fi
     return 1
 }

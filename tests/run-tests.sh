@@ -1794,6 +1794,20 @@ hook_out="$(PATH="${hook_bin}:${PATH}" bash -c "$hook_code"'
 _awsconfd_hook' 2>&1)"
 assert_eq "hook is silent when the live file was only touched" "" "$hook_out"
 
+setup_case "drift_hook_leaves_hand_written_file"
+drift_setup
+hook_bin="${_case_dir}/bin"
+mkdir -p "$hook_bin"
+ln -sf "$BIN" "${hook_bin}/awsconfd"
+hook_code="$("$BIN" hook bash)"
+sleep 1.1
+printf '[profile hand]\nregion = eu-west-1\n' > "$AWSCONFD_CONFIG_FILE"
+hand="$(cat "$AWSCONFD_CONFIG_FILE")"
+hook_out="$(PATH="${hook_bin}:${PATH}" bash -c "$hook_code"'
+_awsconfd_hook' 2>&1)"
+assert_eq "hook is silent when the live file was replaced by a hand-written one" "" "$hook_out"
+assert_eq "hook doesn't rebuild over a hand-written replacement" "$hand" "$(cat "$AWSCONFD_CONFIG_FILE")"
+
 # =============================================================================
 printf '\n=== Summary ===\n'
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
