@@ -84,7 +84,10 @@ eval "$(awsconfd hook bash)"   # or: eval "$(awsconfd hook zsh)"
 Registers a function on `PROMPT_COMMAND` (bash, appended, never clobbering
 whatever was already there) or `precmd_functions` (zsh) that does the
 staleness check - bash builtins only, no fork - and calls
-`awsconfd build --quiet` only when something's actually stale. In the
+`awsconfd build --quiet --hook` only when something's actually stale, or
+when `~/.aws/config` changed after the last build. In that second case
+the build reports drift with a one-line warning, once per edit, instead of
+overwriting it (see [`drift.md`](drift.md)). In the
 common case (nothing stale) this costs nothing measurable. It's the only
 layer that closes the macOS in-place-append gap, and the only one that
 works with no init system at all - which is why it's opt-in rather than
