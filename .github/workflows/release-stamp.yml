@@ -57,12 +57,13 @@ jobs:
 
       - name: Mint App token
         id: app-token
-        if: steps.stamp.outputs.changed == 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
+          # Needed to re-enable auto-merge once the branch is stamped (below).
+          permission-pull-requests: write
 
       - name: Commit the stamp to the release branch
         if: steps.stamp.outputs.changed == 'true'
@@ -106,3 +107,31 @@ jobs:
               sha: commit.sha,
               force: false,
             });
+
+      # GitHub turns auto-merge off when the stamp commit lands on the
+      # release branch (seen on the v0.3.1 release PR), so the release PR
+      # sat open until someone merged it by hand. The stamp push triggers
+      # this workflow again; that run finds the branch already stamped and
+      # turns auto-merge back on. Doing it in the stamping run instead
+      # would race GitHub's own disable.
+      - name: Re-enable auto-merge on the stamped release PR
+        if: steps.stamp.outputs.changed == 'false'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NODE_ID: ${{ github.event.pull_request.node_id }}
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            // GitHub refuses this when the PR is already mergeable with no
+            // required checks pending ("clean status"). That leaves the PR
+            // for a manual merge, as before, so warn rather than fail.
+            try {
+              await github.graphql(`
+                mutation($id: ID!) {
+                  enablePullRequestAutoMerge(input: { pullRequestId: $id, mergeMethod: SQUASH }) {
+                    pullRequest { number }
+                  }
+                }`, { id: process.env.PR_NODE_ID });
+            } catch (error) {
+              core.warning(`Could not re-enable auto-merge: ${error.message}. Merge the release PR by hand.`);
+            }
