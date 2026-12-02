@@ -6,6 +6,8 @@ All notable changes to awsconfd are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-02
+
 ### Added
 
 - Drift detection. `build` keeps a copy of its output in
