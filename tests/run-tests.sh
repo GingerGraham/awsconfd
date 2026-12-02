@@ -1520,6 +1520,295 @@ assert_eq "FAKE_AWS_EXIT writes nothing" \
     "$(printf '[sso-session corp]\nsso_region = eu-west-2')" "$(cat "$conf")"
 
 # =============================================================================
+section "Drift detection (plan P1)"
+# =============================================================================
+# Drift: the live config was changed outside awsconfd (aws configure set,
+# aws login, Granted) since the last build. These tests make the edits by
+# hand the way the AWS CLI does: rewrite a value in place, or append.
+
+# drift_setup - init, one profile fragment with a nested block, one build.
+drift_setup() {
+    "$BIN" init -y >/dev/null 2>&1
+    cat > "$CONFIG_D/200-p.conf" << 'FRAG'
+[profile p]
+region = eu-west-2
+s3 =
+    max_concurrent_requests = 20
+FRAG
+    "$BIN" build --quiet >/dev/null 2>&1
+}
+
+# live_replace <from> <to> - in-place edit of the live config. Matches at
+# the start of a line (after indentation) so commented examples in
+# 000-defaults.conf are left alone.
+live_replace() {
+    local tmp="${_case_dir}/live.tmp"
+    sed "s/^\\([[:space:]]*\\)$1/\\1$2/" "$AWSCONFD_CONFIG_FILE" > "$tmp"
+    cat "$tmp" > "$AWSCONFD_CONFIG_FILE"
+}
+
+# drop_snapshot - simulate an install from before P1: no last-build.conf.
+drop_snapshot() {
+    local state_dir="${XDG_CONFIG_HOME:?}/awsconfd"
+    rm -f "${state_dir}/last-build.conf" "${state_dir}/last-build.target"
+}
+
+setup_case "drift_snapshot_saved"
+drift_setup
+snap="${XDG_CONFIG_HOME}/awsconfd/last-build.conf"
+assert_true "build saves last-build.conf" "$([[ -f $snap ]] && echo 0 || echo 1)"
+assert_true "last-build.conf matches the built config" "$(cmp -s "$snap" "$AWSCONFD_CONFIG_FILE" && echo 0 || echo 1)"
+perms="$(ls -l "$snap" | awk '{print $1}')"
+assert_eq "last-build.conf is mode 0600" "-rw-------" "$perms"
+"$BIN" status --check
+assert_exit "status --check is 0 with no drift" "0" "$?"
+out="$("$BIN" status 2>&1)"
+assert_contains "status reports no drift" "$out" "drift:             none"
+
+setup_case "drift_key_change"
+drift_setup
+live_replace "region = eu-west-2" "region = us-east-1"
+edited="$(cat "$AWSCONFD_CONFIG_FILE")"
+out="$("$BIN" build 2>&1)"; rc=$?
+assert_exit "drift: build exits 5 after a key change" "5" "$rc"
+assert_contains "drift report names the changed key" "$out" "key changed:     [profile p] region"
+assert_contains "drift report says how to resolve" "$out" "build --force"
+assert_eq "drift: the live file is left as edited" "$edited" "$(cat "$AWSCONFD_CONFIG_FILE")"
+assert_eq "drift: the live file is backed up" "$edited" "$(cat "${AWSCONFD_CONFIG_FILE}.awsconfd-drift.1" 2>/dev/null)"
+if [[ "$out" == *"us-east-1"* ]]; then
+    fail "drift report doesn't print values"
+else
+    pass "drift report doesn't print values"
+fi
+"$BIN" build >/dev/null 2>&1
+assert_true "a repeated refused build doesn't add a second identical backup" \
+    "$([[ ! -e "${AWSCONFD_CONFIG_FILE}.awsconfd-drift.2" ]] && echo 0 || echo 1)"
+assert_true "drift backups don't use the hand-written backup name" \
+    "$([[ ! -e "${AWSCONFD_CONFIG_FILE}.awsconfd-backup.1" ]] && echo 0 || echo 1)"
+
+setup_case "drift_section_added_and_nested_key"
+drift_setup
+live_replace "max_concurrent_requests = 20" "max_concurrent_requests = 30"
+printf '\n[profile added]\nregion = eu-west-1\n' >> "$AWSCONFD_CONFIG_FILE"
+out="$("$BIN" build 2>&1)"; rc=$?
+assert_exit "drift: build exits 5 after a new section" "5" "$rc"
+assert_contains "drift report names the added section" "$out" "section added:   [profile added]"
+assert_contains "drift report names a changed nested key" "$out" "key changed:     [profile p] s3.max_concurrent_requests"
+
+setup_case "drift_section_removed"
+drift_setup
+awk '/^\[profile p\]/{skip=1; next} /^\[/{skip=0} !skip' "$AWSCONFD_CONFIG_FILE" > "${_case_dir}/live.tmp"
+cat "${_case_dir}/live.tmp" > "$AWSCONFD_CONFIG_FILE"
+out="$("$BIN" build 2>&1)"; rc=$?
+assert_exit "drift: build exits 5 after a removed section" "5" "$rc"
+assert_contains "drift report names the removed section" "$out" "section removed: [profile p]"
+
+setup_case "drift_key_added"
+drift_setup
+printf 'login_session = arn:aws:iam::111111111111:user/me\n' >> "$AWSCONFD_CONFIG_FILE"
+out="$("$BIN" build 2>&1)"; rc=$?
+assert_exit "drift: build exits 5 after an aws login-style key" "5" "$rc"
+assert_contains "drift report names the added key" "$out" "key added:       [profile p] login_session"
+
+setup_case "drift_comment_only"
+drift_setup
+printf '# a note\n' >> "$AWSCONFD_CONFIG_FILE"
+out="$("$BIN" build 2>&1)"; rc=$?
+assert_exit "drift: a comment-only edit still stops the build" "5" "$rc"
+assert_contains "drift report says comments or whitespace only" "$out" "comments or whitespace only"
+
+setup_case "drift_force"
+drift_setup
+built="$(cat "$AWSCONFD_CONFIG_FILE")"
+live_replace "region = eu-west-2" "region = us-east-1"
+edited="$(cat "$AWSCONFD_CONFIG_FILE")"
+out="$("$BIN" build --force 2>&1)"; rc=$?
+assert_exit "build --force exits 0 on drift" "0" "$rc"
+assert_eq "build --force rebuilds from the fragments" "$built" "$(cat "$AWSCONFD_CONFIG_FILE")"
+assert_eq "build --force backs up the drifted file first" "$edited" "$(cat "${AWSCONFD_CONFIG_FILE}.awsconfd-drift.1" 2>/dev/null)"
+assert_contains "build --force says where the backup is" "$out" "awsconfd-drift.1"
+"$BIN" status --check
+assert_exit "status --check is 0 after build --force" "0" "$?"
+
+setup_case "drift_resolved_by_copying_into_fragment"
+drift_setup
+live_replace "region = eu-west-2" "region = us-east-1"
+sed 's/^region = eu-west-2/region = us-east-1/' "$CONFIG_D/200-p.conf" > "${_case_dir}/frag.tmp"
+cat "${_case_dir}/frag.tmp" > "$CONFIG_D/200-p.conf"
+"$BIN" build --quiet >/dev/null 2>&1
+assert_exit "a drifted edit already copied into a fragment builds without --force" "0" "$?"
+"$BIN" status --check
+assert_exit "status --check is 0 once the fragment holds the edit" "0" "$?"
+
+setup_case "drift_dry_run"
+drift_setup
+live_replace "region = eu-west-2" "region = us-east-1"
+edited="$(cat "$AWSCONFD_CONFIG_FILE")"
+out="$("$BIN" build --dry-run 2>&1)"; rc=$?
+assert_exit "build --dry-run exits 5 on drift" "5" "$rc"
+assert_contains "build --dry-run prints the drift report" "$out" "key changed:     [profile p] region"
+assert_eq "build --dry-run leaves the live file alone" "$edited" "$(cat "$AWSCONFD_CONFIG_FILE")"
+assert_true "build --dry-run takes no backup" \
+    "$([[ ! -e "${AWSCONFD_CONFIG_FILE}.awsconfd-drift.1" ]] && echo 0 || echo 1)"
+out="$("$BIN" build --dry-run --force 2>/dev/null)"; rc=$?
+assert_exit "build --dry-run --force exits 0" "0" "$rc"
+assert_contains "build --dry-run --force previews the rebuild" "$out" "region = eu-west-2"
+assert_eq "build --dry-run --force writes nothing" "$edited" "$(cat "$AWSCONFD_CONFIG_FILE")"
+assert_true "build --dry-run --force takes no backup" \
+    "$([[ ! -e "${AWSCONFD_CONFIG_FILE}.awsconfd-drift.1" ]] && echo 0 || echo 1)"
+
+setup_case "drift_status_doctor"
+drift_setup
+live_replace "region = eu-west-2" "region = us-east-1"
+"$BIN" status --check
+assert_exit "status --check returns 5 on drift" "5" "$?"
+out="$("$BIN" status 2>&1)"
+assert_contains "status shows drift: DETECTED" "$out" "drift:             DETECTED"
+assert_contains "status lists the drifted key" "$out" "key changed:     [profile p] region"
+out="$("$BIN" doctor 2>&1)"; rc=$?
+assert_exit "doctor returns 5 on drift" "5" "$rc"
+assert_contains "doctor reports drift as blocking" "$out" "drift detected"
+
+setup_case "drift_refuses_fragment_commands"
+drift_setup
+cat > "$CONFIG_D/210-q.conf" << 'FRAG'
+[profile q]
+region = eu-west-2
+FRAG
+"$BIN" build --quiet >/dev/null 2>&1
+live_replace "region = eu-west-2" "region = us-east-1"
+frags_before="$(ls "$CONFIG_D")"
+"$BIN" disable 210 >/dev/null 2>&1
+assert_exit "disable refuses on drift with exit 5" "5" "$?"
+"$BIN" add-profile r --type static --region eu-west-2 --non-interactive >/dev/null 2>&1
+assert_exit "add-profile refuses on drift with exit 5" "5" "$?"
+"$BIN" add-sso corp --start-url https://d-1.awsapps.com/start --sso-region eu-west-2 --non-interactive >/dev/null 2>&1
+assert_exit "add-sso refuses on drift with exit 5" "5" "$?"
+cat > "${_case_dir}/spec.ini" << 'SPEC'
+[profile s]
+region = eu-west-2
+SPEC
+"$BIN" apply --spec "${_case_dir}/spec.ini" >/dev/null 2>&1
+assert_exit "apply refuses on drift with exit 5" "5" "$?"
+"$BIN" migrate --yes >/dev/null 2>&1
+assert_exit "migrate refuses on drift with exit 5" "5" "$?"
+assert_eq "refused commands change no fragment" "$frags_before" "$(ls "$CONFIG_D")"
+
+setup_case "drift_upgrade_no_snapshot"
+drift_setup
+drop_snapshot
+live_replace "region = eu-west-2" "region = us-east-1"
+edited="$(cat "$AWSCONFD_CONFIG_FILE")"
+out="$("$BIN" build 2>&1)"; rc=$?
+assert_exit "first build after upgrade continues" "0" "$rc"
+assert_contains "first build after upgrade says there was no snapshot" "$out" "no build snapshot yet"
+assert_eq "first build after upgrade backs up a changed generated file" "$edited" "$(cat "${AWSCONFD_CONFIG_FILE}.awsconfd-drift.1" 2>/dev/null)"
+assert_true "first build after upgrade saves the snapshot" \
+    "$([[ -f "${XDG_CONFIG_HOME}/awsconfd/last-build.conf" ]] && echo 0 || echo 1)"
+
+setup_case "drift_upgrade_no_snapshot_unchanged"
+drift_setup
+drop_snapshot
+out="$("$BIN" build 2>&1)"; rc=$?
+assert_exit "no-op build after upgrade exits 0" "0" "$rc"
+assert_contains "no-op build after upgrade gives a one-time notice" "$out" "saved a build snapshot"
+assert_true "no-op build after upgrade takes no backup" \
+    "$([[ ! -e "${AWSCONFD_CONFIG_FILE}.awsconfd-drift.1" ]] && echo 0 || echo 1)"
+out="$("$BIN" build 2>&1)"
+if [[ "$out" == *"saved a build snapshot"* ]]; then
+    fail "the snapshot notice is shown only once"
+else
+    pass "the snapshot notice is shown only once"
+fi
+
+setup_case "drift_no_provenance"
+"$BIN" init -y >/dev/null 2>&1
+cat > "$CONFIG_D/200-p.conf" << 'FRAG'
+[profile p]
+region = eu-west-2
+FRAG
+"$BIN" build --no-provenance --quiet >/dev/null 2>&1
+"$BIN" build --no-provenance --quiet >/dev/null 2>&1
+assert_exit "--no-provenance rebuild is not drift" "0" "$?"
+live_replace "region = eu-west-2" "region = us-east-1"
+"$BIN" build --no-provenance --quiet >/dev/null 2>&1
+assert_exit "--no-provenance build detects drift" "5" "$?"
+
+setup_case "drift_other_config_file"
+drift_setup
+"$BIN" --config-file "${_case_home}/other-config" --config-dir "$CONFIG_D" build --quiet >/dev/null 2>&1
+assert_exit "a build for another --config-file is not drift" "0" "$?"
+
+setup_case "drift_hand_written_file_not_drift"
+drift_setup
+printf '[profile hand]\nregion = eu-west-1\n' > "$AWSCONFD_CONFIG_FILE"
+"$BIN" build --quiet >/dev/null 2>&1
+assert_exit "a file without the banner is not drift" "0" "$?"
+assert_true "a file without the banner gets the hand-written backup" \
+    "$([[ -f "${AWSCONFD_CONFIG_FILE}.awsconfd-backup.1" ]] && echo 0 || echo 1)"
+
+setup_case "drift_deleted_live_file"
+drift_setup
+mv "$AWSCONFD_CONFIG_FILE" "${_case_dir}/moved-away"
+"$BIN" build --quiet >/dev/null 2>&1
+assert_exit "a deleted live file is rebuilt, not drift" "0" "$?"
+
+# The hook tests eval the printed bash hook in a child shell, with
+# awsconfd on PATH, and call _awsconfd_hook once per simulated prompt.
+setup_case "drift_hook_warns_once"
+drift_setup
+hook_bin="${_case_dir}/bin"
+mkdir -p "$hook_bin"
+ln -sf "$BIN" "${hook_bin}/awsconfd"
+hook_code="$("$BIN" hook bash)"
+sleep 1.1
+live_replace "region = eu-west-2" "region = us-east-1"
+hook_out="$(PATH="${hook_bin}:${PATH}" bash -c "$hook_code"'
+_awsconfd_hook; echo "--prompt--"; _awsconfd_hook; echo "--prompt--"' 2>&1)"
+first="${hook_out%%--prompt--*}"
+rest="${hook_out#*--prompt--}"
+assert_contains "hook warns at the first prompt after a native edit" "$first" "was changed outside awsconfd"
+assert_eq "hook warning is one line" "1" "$(printf '%s' "$first" | grep -c .)"
+assert_eq "hook stays silent at the next prompt" $'\n--prompt--' "$rest"
+assert_eq "hook leaves the drifted file alone" "region = us-east-1" "$(grep '^region' "$AWSCONFD_CONFIG_FILE")"
+sleep 1.1
+touch "$CONFIG_D/200-p.conf"
+hook_out="$(PATH="${hook_bin}:${PATH}" bash -c "$hook_code"'
+_awsconfd_hook' 2>&1)"
+assert_eq "hook stays silent when a fragment change meets known drift" "" "$hook_out"
+sleep 1.1
+printf '# another edit\n' >> "$AWSCONFD_CONFIG_FILE"
+hook_out="$(PATH="${hook_bin}:${PATH}" bash -c "$hook_code"'
+_awsconfd_hook' 2>&1)"
+assert_contains "hook warns again after a new native edit" "$hook_out" "was changed outside awsconfd"
+
+setup_case "drift_hook_quiet_without_drift"
+drift_setup
+hook_bin="${_case_dir}/bin"
+mkdir -p "$hook_bin"
+ln -sf "$BIN" "${hook_bin}/awsconfd"
+hook_code="$("$BIN" hook bash)"
+sleep 1.1
+touch "$AWSCONFD_CONFIG_FILE"
+hook_out="$(PATH="${hook_bin}:${PATH}" bash -c "$hook_code"'
+_awsconfd_hook' 2>&1)"
+assert_eq "hook is silent when the live file was only touched" "" "$hook_out"
+
+setup_case "drift_hook_leaves_hand_written_file"
+drift_setup
+hook_bin="${_case_dir}/bin"
+mkdir -p "$hook_bin"
+ln -sf "$BIN" "${hook_bin}/awsconfd"
+hook_code="$("$BIN" hook bash)"
+sleep 1.1
+printf '[profile hand]\nregion = eu-west-1\n' > "$AWSCONFD_CONFIG_FILE"
+hand="$(cat "$AWSCONFD_CONFIG_FILE")"
+hook_out="$(PATH="${hook_bin}:${PATH}" bash -c "$hook_code"'
+_awsconfd_hook' 2>&1)"
+assert_eq "hook is silent when the live file was replaced by a hand-written one" "" "$hook_out"
+assert_eq "hook doesn't rebuild over a hand-written replacement" "$hand" "$(cat "$AWSCONFD_CONFIG_FILE")"
+
+# =============================================================================
 printf '\n=== Summary ===\n'
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 if [[ $FAIL -gt 0 ]]; then

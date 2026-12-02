@@ -782,12 +782,14 @@ _config_stale() {
 
 _SKIP_BUILD_BACKUP=0
 
+# _backup_path_for <target> [kind]
+# Next free <target>.awsconfd-<kind>.N; kind defaults to "backup".
 _backup_path_for() {
-    local target="$1" n=1
-    while [[ -f "${target}.awsconfd-backup.${n}" ]]; do
+    local target="$1" kind="${2:-backup}" n=1
+    while [[ -f "${target}.awsconfd-${kind}.${n}" ]]; do
         n=$((n + 1))
     done
-    printf '%s.awsconfd-backup.%s\n' "$target" "$n"
+    printf '%s.awsconfd-%s.%s\n' "$target" "$kind" "$n"
 }
 
 # True if the file carries the generated-file sentinel.
@@ -795,6 +797,243 @@ _is_generated_file() {
     local f="$1"
     [[ -f $f ]] || return 1
     grep -qF "$BANNER_SENTINEL" "$f" 2>/dev/null
+}
+
+# =============================================================================
+# DRIFT (plan P1)
+# =============================================================================
+# Drift is any difference between the live config file and the copy of it
+# that the last successful build saved (last-build.conf). Native commands
+# such as `aws configure set`, `aws login` and Granted write to the live
+# file directly. Without this check, the next build would overwrite their
+# edits with no backup, because the file still carries our banner.
+#
+# Only a file that carries the banner can drift. A file without it is
+# hand-written or foreign, and the older first-build backup covers it.
+#
+# The snapshot is saved together with the path of the config file it was
+# taken for. A build for a different --config-file then counts as having no
+# snapshot instead of reporting false drift.
+
+readonly EXIT_DRIFT=5
+
+_build_snapshot_file() { printf '%s/last-build.conf\n' "$AWSCONFD_STATE_DIR"; }
+_build_snapshot_target_file() { printf '%s/last-build.target\n' "$AWSCONFD_STATE_DIR"; }
+_drift_notified_file() { printf '%s/.drift-notified\n' "$AWSCONFD_STATE_DIR"; }
+
+# True when a snapshot exists and was taken for the current config file.
+_have_build_snapshot() {
+    local snapshot target_file recorded_target
+    snapshot="$(_build_snapshot_file)"
+    target_file="$(_build_snapshot_target_file)"
+    [[ -f $snapshot && -f $target_file ]] || return 1
+    recorded_target="$(cat "$target_file")"
+    [[ $recorded_target == "$AWSCONFD_CONFIG_FILE" ]] || return 1
+    return 0
+}
+
+# Copy the live config file to the snapshot (mode 0600, atomic move), and
+# clear the hook's "already warned" record.
+_save_build_snapshot() {
+    local snapshot tmp
+    snapshot="$(_build_snapshot_file)"
+    mkdir -p "$AWSCONFD_STATE_DIR"
+    tmp="$(mktemp "${AWSCONFD_STATE_DIR}/.last-build.XXXXXX")"
+    cp "$AWSCONFD_CONFIG_FILE" "$tmp"
+    chmod 0600 "$tmp"
+    mv "$tmp" "$snapshot"
+    printf '%s\n' "$AWSCONFD_CONFIG_FILE" > "$(_build_snapshot_target_file)"
+    rm -f "$(_drift_notified_file)"
+    return 0
+}
+
+# True when the live config file has drifted from the last build.
+_drift_detected() {
+    [[ -f $AWSCONFD_CONFIG_FILE ]] || return 1
+    _is_generated_file "$AWSCONFD_CONFIG_FILE" || return 1
+    _have_build_snapshot || return 1
+    if cmp -s "$(_build_snapshot_file)" "$AWSCONFD_CONFIG_FILE"; then
+        return 1
+    fi
+    return 0
+}
+
+# _drift_report <old-file> <new-file>
+# Prints one line per section or top-level key that was added, changed or
+# removed between the two files. Comment lines, blank lines and
+# indentation-only differences are ignored. A nested setting (an indented
+# line under `s3 =`) is reported as parent.child. Values are never printed,
+# so a secret placed in the file by mistake doesn't reach a terminal or log.
+_drift_report() {
+    local old_file="$1" new_file="$2"
+    awk '
+        function trim(s) {
+            sub(/^[ \t]+/, "", s)
+            sub(/[ \t\r]+$/, "", s)
+            return s
+        }
+        function add_section(side, s) {
+            if (!((side, s) in has_section)) {
+                has_section[side, s] = 1
+                section_count[side] = section_count[side] + 1
+                section_at[side, section_count[side]] = s
+            }
+        }
+        function add_key(side, s, k, v) {
+            if (!((side, s, k) in value)) {
+                key_count[side, s] = key_count[side, s] + 1
+                key_at[side, s, key_count[side, s]] = k
+            }
+            value[side, s, k] = v
+        }
+        function label(s) {
+            if (s == "") return "(before the first section)"
+            return "[" s "]"
+        }
+        FNR == 1 {
+            section = ""
+            parent = ""
+            side = (FILENAME == ARGV[1]) ? "old" : "new"
+        }
+        {
+            line = $0
+            t = trim(line)
+            if (t == "" || substr(t, 1, 1) == "#" || substr(t, 1, 1) == ";") next
+            if (t ~ /^\[.*\]$/) {
+                section = trim(substr(t, 2, length(t) - 2))
+                gsub(/[ \t]+/, " ", section)
+                parent = ""
+                add_section(side, section)
+                next
+            }
+            eq = index(t, "=")
+            if (eq > 0) {
+                k = trim(substr(t, 1, eq - 1))
+                v = trim(substr(t, eq + 1))
+            } else {
+                k = t
+                v = ""
+            }
+            if (line ~ /^[ \t]/ && parent != "") {
+                k = parent "." k
+            } else {
+                parent = k
+            }
+            add_section(side, section)
+            add_key(side, section, k, v)
+        }
+        END {
+            changes = 0
+            for (i = 1; i <= section_count["new"]; i = i + 1) {
+                s = section_at["new", i]
+                if (!(("old", s) in has_section)) {
+                    printf "  section added:   %s\n", label(s)
+                    changes = changes + 1
+                    continue
+                }
+                for (j = 1; j <= key_count["new", s]; j = j + 1) {
+                    k = key_at["new", s, j]
+                    if (!(("old", s, k) in value)) {
+                        printf "  key added:       %s %s\n", label(s), k
+                        changes = changes + 1
+                    } else if (value["old", s, k] != value["new", s, k]) {
+                        printf "  key changed:     %s %s\n", label(s), k
+                        changes = changes + 1
+                    }
+                }
+                for (j = 1; j <= key_count["old", s]; j = j + 1) {
+                    k = key_at["old", s, j]
+                    if (!(("new", s, k) in value)) {
+                        printf "  key removed:     %s %s\n", label(s), k
+                        changes = changes + 1
+                    }
+                }
+            }
+            for (i = 1; i <= section_count["old"]; i = i + 1) {
+                s = section_at["old", i]
+                if (!(("new", s) in has_section)) {
+                    printf "  section removed: %s\n", label(s)
+                    changes = changes + 1
+                }
+            }
+            if (changes == 0) {
+                print "  comments or whitespace only"
+            }
+        }
+    ' "$old_file" "$new_file"
+    return 0
+}
+
+# True when two built files are identical apart from the banner's
+# fragments-digest line, which changes whenever any fragment changes.
+_same_except_digest() {
+    cmp -s <(grep -v '^#  fragments-digest: ' "$1") <(grep -v '^#  fragments-digest: ' "$2")
+}
+
+# Prints the drift report and how to resolve it, on stderr.
+_drift_explain() {
+    _err "$(_display_path "$AWSCONFD_CONFIG_FILE") was changed outside ${PROG} since the last build:"
+    _drift_report "$(_build_snapshot_file)" "$AWSCONFD_CONFIG_FILE" >&2
+    _drift_resolution_hint >&2
+    return 0
+}
+
+_drift_resolution_hint() {
+    printf '  These changes are not in any fragment, so a rebuild would lose them.\n'
+    printf '  To keep them, copy them into a fragment in %s.\n' "$(_display_path "$AWSCONFD_CONFIG_DIR")"
+    printf "  Then run '%s build --force'. It backs up %s first.\n" "$PROG" "$(_display_path "$AWSCONFD_CONFIG_FILE")"
+    return 0
+}
+
+# _refuse_if_drift <command>
+# For commands that change fragments and then build. Refusing before any
+# fragment is touched means the command either happens completely or not at
+# all. Returns 1 on drift; the caller returns EXIT_DRIFT.
+_refuse_if_drift() {
+    local cmd="$1"
+    _drift_detected || return 0
+    _err "${cmd}: refused, nothing was changed"
+    _drift_explain
+    return 1
+}
+
+# Back up the live config file as <config>.awsconfd-drift.N and print the
+# backup's path. Reuses the newest drift backup when it already holds the
+# same content, so a build refused at every prompt doesn't pile up copies.
+# Drift backups have their own name so `uninstall --purge`, which restores
+# the newest .awsconfd-backup.N, still restores the original hand-written
+# config.
+_drift_backup() {
+    local newest="" n=1
+    while [[ -f "${AWSCONFD_CONFIG_FILE}.awsconfd-drift.${n}" ]]; do
+        newest="${AWSCONFD_CONFIG_FILE}.awsconfd-drift.${n}"
+        n=$((n + 1))
+    done
+    if [[ -n $newest ]] && cmp -s "$newest" "$AWSCONFD_CONFIG_FILE"; then
+        printf '%s\n' "$newest"
+        return 0
+    fi
+    local backup
+    backup="$(_backup_path_for "$AWSCONFD_CONFIG_FILE" drift)"
+    cp -p "$AWSCONFD_CONFIG_FILE" "$backup"
+    chmod 0600 "$backup"
+    printf '%s\n' "$backup"
+    return 0
+}
+
+# Shell-hook output on drift: one line, once per distinct live file. The
+# checksum of the live file is recorded; a later prompt with the same file
+# stays silent, and a new native edit warns again.
+_drift_hook_notice() {
+    local notified current
+    notified="$(_drift_notified_file)"
+    current="$(cksum < "$AWSCONFD_CONFIG_FILE")"
+    if [[ -f $notified ]] && [[ "$(cat "$notified")" == "$current" ]]; then
+        return 0
+    fi
+    printf '%s\n' "$current" > "$notified"
+    _warn "$(_display_path "$AWSCONFD_CONFIG_FILE") was changed outside ${PROG} and was not rebuilt; run '${PROG} status' for details"
+    return 0
 }
 
 _render_banner() {
@@ -820,11 +1059,14 @@ _render_banner() {
 }
 
 cmd_build() {
+    local force=0 hook_mode=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --no-provenance) NO_PROVENANCE=1; shift ;;
             --dry-run) DRY_RUN=1; shift ;;
             --strict) STRICT=1; shift ;;
+            --force) force=1; shift ;;
+            --hook) hook_mode=1; shift ;;
             *) _err "build: unknown option $1"; return 2 ;;
         esac
     done
@@ -881,11 +1123,58 @@ cmd_build() {
         fi
     done
 
+    # Drift check (plan P1). Without --force a drifted file is backed up and
+    # left alone. --dry-run reports and writes nothing, not even the backup.
+    # A drifted file that already matches the new output loses nothing (the
+    # edit was copied into a fragment), so it isn't treated as drift.
+    local drift=0 drift_backup=""
+    if _drift_detected && ! _same_except_digest "$tmp" "$AWSCONFD_CONFIG_FILE"; then
+        drift=1
+    fi
+
     if [[ $DRY_RUN -eq 1 ]]; then
+        if [[ $drift -eq 1 ]]; then
+            _drift_explain
+            if [[ $force -eq 0 ]]; then
+                _err "dry-run: build would stop here (exit ${EXIT_DRIFT}); nothing was written"
+                rm -f "$tmp"
+                trap - EXIT INT TERM
+                return $EXIT_DRIFT
+            fi
+            _info "dry-run: --force would back up $(_display_path "$AWSCONFD_CONFIG_FILE") and rebuild it as below"
+        fi
         cat "$tmp"
         rm -f "$tmp"
         trap - EXIT INT TERM
         return 0
+    fi
+
+    if [[ $drift -eq 1 ]]; then
+        drift_backup="$(_drift_backup)"
+        if [[ $force -eq 0 ]]; then
+            rm -f "$tmp"
+            trap - EXIT INT TERM
+            if [[ $hook_mode -eq 1 ]]; then
+                _drift_hook_notice
+            else
+                _drift_explain
+                _err "build: not rebuilt; the current file is backed up at $(_display_path "$drift_backup")"
+            fi
+            return $EXIT_DRIFT
+        fi
+        _warn "build --force: backed up the drifted file to $(_display_path "$drift_backup") before rebuilding"
+    fi
+
+    # First build with this version (or for this --config-file): there is no
+    # snapshot to compare with, so any edits already in a generated file
+    # can't be told apart from fragment changes. Back the file up once
+    # rather than risk losing them.
+    if [[ $drift -eq 0 ]] && ! _have_build_snapshot \
+        && _is_generated_file "$AWSCONFD_CONFIG_FILE" \
+        && ! cmp -s "$tmp" "$AWSCONFD_CONFIG_FILE"; then
+        drift_backup="$(_drift_backup)"
+        _warn "no build snapshot yet, so edits made outside ${PROG} can't be detected this time"
+        _warn "backed up the current file to $(_display_path "$drift_backup") before rebuilding (one time only)"
     fi
 
     # No-op path (§6.4): if identical to what's already there, touch nothing,
@@ -895,6 +1184,12 @@ cmd_build() {
     if [[ -f $AWSCONFD_CONFIG_FILE ]] && cmp -s "$tmp" "$AWSCONFD_CONFIG_FILE"; then
         rm -f "$tmp"
         trap - EXIT INT TERM
+        if ! _have_build_snapshot; then
+            _save_build_snapshot
+            _info "saved a build snapshot; edits made outside ${PROG} are detected from now on"
+        elif ! cmp -s "$(_build_snapshot_file)" "$AWSCONFD_CONFIG_FILE"; then
+            _save_build_snapshot
+        fi
         _touch_last_build_marker
         _verbose "config is up to date, no-op"
         return 0
@@ -916,6 +1211,7 @@ cmd_build() {
     chmod 0600 "$tmp"
     mv "$tmp" "$AWSCONFD_CONFIG_FILE"
     trap - EXIT INT TERM
+    _save_build_snapshot
     _touch_last_build_marker
 
     _success "config built: $(_display_path "$AWSCONFD_CONFIG_FILE")"
@@ -1800,6 +2096,9 @@ cmd_status() {
     fi
 
     if [[ $check_mode -eq 1 ]]; then
+        if _drift_detected; then
+            return $EXIT_DRIFT
+        fi
         if _config_stale; then
             return 4
         fi
@@ -1850,11 +2149,35 @@ cmd_status() {
         printf 'staleness:         up to date\n'
     fi
 
+    local show_drift_report=0
+    if _drift_detected; then
+        printf 'drift:             DETECTED - edited outside %s since the last build\n' "$PROG"
+        show_drift_report=1
+    elif _have_build_snapshot; then
+        printf 'drift:             none\n'
+    elif [[ -f $AWSCONFD_CONFIG_FILE ]]; then
+        printf 'drift:             unknown - no build snapshot yet; run: %s build\n' "$PROG"
+    else
+        printf 'drift:             n/a (no config file yet)\n'
+    fi
+
     local backup_count=0 b
     for b in "${AWSCONFD_CONFIG_FILE}".awsconfd-backup.*; do
         [[ -f $b ]] && backup_count=$((backup_count + 1))
     done
     printf 'backups:           %s\n' "$backup_count"
+
+    local drift_backup_count=0
+    for b in "${AWSCONFD_CONFIG_FILE}".awsconfd-drift.*; do
+        [[ -f $b ]] && drift_backup_count=$((drift_backup_count + 1))
+    done
+    printf 'drift backups:     %s\n' "$drift_backup_count"
+
+    if [[ $show_drift_report -eq 1 ]]; then
+        printf '\nedits made outside %s since the last build:\n' "$PROG"
+        _drift_report "$(_build_snapshot_file)" "$AWSCONFD_CONFIG_FILE"
+        _drift_resolution_hint
+    fi
 
     printf '\n'
     _watch_status_report
@@ -2015,9 +2338,21 @@ cmd_doctor() {
     fi
 
     _run_validation full
+
+    # Drift is blocking: the next build refuses until it is resolved.
+    local drift=0
+    if _drift_detected; then
+        drift=1
+        _drift_explain
+    fi
+
     if [[ $_V_ERRORS -gt 0 ]]; then
         _err "doctor: ${_V_ERRORS} error(s), ${_V_WARNINGS} warning(s)"
         return 3
+    fi
+    if [[ $drift -eq 1 ]]; then
+        _err "doctor: drift detected; build will refuse until it is resolved"
+        return $EXIT_DRIFT
     fi
     if [[ $_V_WARNINGS -gt 0 ]]; then
         _info "doctor: 0 errors, ${_V_WARNINGS} warning(s)"
@@ -2104,6 +2439,7 @@ cmd_enable() {
         _err "fragment not found: $given"
         return 1
     fi
+    _refuse_if_drift enable || return $EXIT_DRIFT
     local enabled="${AWSCONFD_CONFIG_DIR}/${base}.conf"
     local disabled="${AWSCONFD_CONFIG_DIR}/${base}.conf.disabled"
     if [[ -f $disabled ]]; then
@@ -2130,6 +2466,7 @@ cmd_disable() {
         _err "fragment not found: $given"
         return 1
     fi
+    _refuse_if_drift disable || return $EXIT_DRIFT
     local enabled="${AWSCONFD_CONFIG_DIR}/${base}.conf"
     local disabled="${AWSCONFD_CONFIG_DIR}/${base}.conf.disabled"
     if [[ -f $enabled ]]; then
@@ -2222,6 +2559,7 @@ cmd_add_sso() {
     done
 
     [[ -d $AWSCONFD_CONFIG_DIR ]] || { _err "config.d not found; run '${PROG} init' first"; return 1; }
+    _refuse_if_drift add-sso || return $EXIT_DRIFT
     _scheme_load || true
 
     if [[ -z $name ]]; then
@@ -2433,6 +2771,7 @@ cmd_add_profile() {
     done
 
     [[ -d $AWSCONFD_CONFIG_DIR ]] || { _err "config.d not found; run '${PROG} init' first"; return 1; }
+    _refuse_if_drift add-profile || return $EXIT_DRIFT
     _scheme_load || true
 
     if [[ -z $name ]]; then
@@ -2663,6 +3002,7 @@ cmd_apply() {
     [[ -f $spec_file ]] || { _err "spec file not found: $spec_file"; return 1; }
 
     [[ -d $AWSCONFD_CONFIG_DIR ]] || { _err "config.d not found; run '${PROG} init' first"; return 1; }
+    _refuse_if_drift apply || return $EXIT_DRIFT
 
     # --- Parse [awsconfd] / [awsconfd:scheme] / [awsconfd:layout] plus
     #     payload sections, in file order. ---
@@ -3005,9 +3345,25 @@ _awsconfd_stale() {
         [[ -e $f ]] || continue
         [[ $f -nt $c ]] && return 0
     done
+    # Edited outside awsconfd (aws configure, aws login, Granted) since the
+    # last build: let build report the drift, once per distinct edit. Only
+    # for a file that still carries the banner (read with builtins, no
+    # fork): a hand-written replacement is not drift, and a build here
+    # would overwrite it.
+    local s="${XDG_CONFIG_HOME:-$HOME/.config}/awsconfd"
+    if [[ -f $s/last-build.conf && $c -nt $s/.last-build ]]; then
+        local line n=0
+        while [[ $n -lt 20 ]] && IFS= read -r line; do
+            n=$((n + 1))
+            [[ $line == "# awsconfd-generated: v1" ]] || continue
+            [[ -f $s/.drift-notified ]] || return 0
+            [[ $c -nt $s/.drift-notified ]] && return 0
+            break
+        done < "$c"
+    fi
     return 1
 }
-_awsconfd_hook() { _awsconfd_stale && awsconfd build --quiet; return 0; }
+_awsconfd_hook() { _awsconfd_stale && awsconfd build --quiet --hook; return 0; }
 case "${PROMPT_COMMAND:-}" in
     *_awsconfd_hook*) ;;
     "")  PROMPT_COMMAND="_awsconfd_hook" ;;
@@ -3030,9 +3386,25 @@ _awsconfd_stale() {
         [[ -e $f ]] || continue
         [[ $f -nt $c ]] && return 0
     done
+    # Edited outside awsconfd (aws configure, aws login, Granted) since the
+    # last build: let build report the drift, once per distinct edit. Only
+    # for a file that still carries the banner (read with builtins, no
+    # fork): a hand-written replacement is not drift, and a build here
+    # would overwrite it.
+    local s="${XDG_CONFIG_HOME:-$HOME/.config}/awsconfd"
+    if [[ -f $s/last-build.conf && $c -nt $s/.last-build ]]; then
+        local line n=0
+        while [[ $n -lt 20 ]] && IFS= read -r line; do
+            n=$((n + 1))
+            [[ $line == "# awsconfd-generated: v1" ]] || continue
+            [[ -f $s/.drift-notified ]] || return 0
+            [[ $c -nt $s/.drift-notified ]] && return 0
+            break
+        done < "$c"
+    fi
     return 1
 }
-_awsconfd_hook() { _awsconfd_stale && awsconfd build --quiet; return 0; }
+_awsconfd_hook() { _awsconfd_stale && awsconfd build --quiet --hook; return 0; }
 autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook precmd _awsconfd_hook \
   || precmd_functions+=(_awsconfd_hook)
 HOOK_EOF
@@ -3386,6 +3758,7 @@ cmd_migrate() {
     [[ $DRY_RUN -eq 1 ]] && check_only=1
 
     [[ -d $AWSCONFD_CONFIG_DIR ]] || { _err "config.d not found; run '${PROG} init' first"; return 1; }
+    _refuse_if_drift migrate || return $EXIT_DRIFT
 
     local strict_value="false"
     if [[ -f $SCHEME_FILE ]]; then
@@ -3628,8 +4001,11 @@ COMMANDS
                           explicit 2-digit layout entries in place
     migrate               Convert managed legacy 2-digit layout to 3-digit
                           use --dry-run to preview, --yes to skip confirm
-    build                 Assemble ~/.aws/config from the fragments
-    status                Show fragments, staleness, and watcher state
+    build [--force]       Assemble ~/.aws/config from the fragments. Stops
+                          (exit 5) if ~/.aws/config was edited outside
+                          ${PROG} since the last build; --force backs it
+                          up and rebuilds
+    status                Show fragments, staleness, drift and watcher state
     doctor [--fix]        Validate the fragments; optionally repair
     list SUBJECT           List profiles | sso-sessions | fragments
                            add --with-credentials-file for profile diagnostics
@@ -3661,6 +4037,10 @@ FILES
     ~/.aws/config                     Generated. Do not edit.
     ~/.aws/config.d/*.conf             The source of truth.
     ~/.config/awsconfd/scheme.conf    Your numbering scheme.
+    ~/.config/awsconfd/last-build.conf
+                                      Copy of the last build, used to
+                                      detect edits made outside ${PROG}.
+    ~/.aws/config.awsconfd-drift.N    Backups of edits made outside ${PROG}.
 
 EXIT STATUS
     0  success
@@ -3668,6 +4048,7 @@ EXIT STATUS
     2  usage error
     3  validation failure
     4  status --check: the config is stale
+    5  drift: ~/.aws/config was edited outside ${PROG} since the last build
 
 EXAMPLES
     # First run

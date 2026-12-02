@@ -146,8 +146,8 @@ awsconfd --help
 | `add-profile [NAME]`                    | Add or update a `[profile ...]` block                              |
 | `apply --spec FILE \| - [--force-modern-layout]` | Generate fragments from a spec file (or stdin), then build |
 | `migrate [--dry-run\|--check] [--yes]` | Convert managed legacy 2-digit layout to the modern 3-digit model |
-| `build`                                 | Assemble `~/.aws/config` from fragments                            |
-| `status`                                | Show fragments, staleness, and watcher state                       |
+| `build [--force]`                       | Assemble `~/.aws/config` from fragments; stops on drift (exit 5)   |
+| `status`                                | Show fragments, staleness, drift, and watcher state                |
 | `doctor [--fix]`                        | Validate fragments; optionally repair auto-fixable issues          |
 | `list SUBJECT`                          | List `profiles`, `sso-sessions`, or `fragments`                    |
 | `list profiles --with-credentials-file` | Include read-only shared-credentials-file profiles for diagnostics |
@@ -329,6 +329,20 @@ awsconfd enable 210-customer-a-audit
 unless the shorthand is ambiguous with another fragment prefix, in which case
 `awsconfd` now asks you to be explicit.)
 
+## Edits made by the AWS CLI and other tools
+
+`aws configure set`, `aws configure sso`, `aws login` and Granted write to
+`~/.aws/config` directly. awsconfd keeps a copy of each build and compares
+before it rebuilds. If the live file was changed since, that's **drift**:
+the build backs the file up as `~/.aws/config.awsconfd-drift.N`, lists the
+sections and keys that changed, and stops with exit code 5 instead of
+overwriting them.
+
+To keep the changes, copy them into a fragment and rebuild. To discard
+them, run `awsconfd build --force` (it backs up first). `status`, `doctor`
+and the shell hook report drift too. Full details:
+[`docs/drift.md`](docs/drift.md).
+
 ## What it does **not** do
 
 - **Credentials.** Never writes, imports, or backs up
@@ -370,6 +384,10 @@ loud (non-fatal) warning exactly for this case when `aws` is on `PATH`.
 expected when the same profile exists in both config.d and
 `~/.aws/credentials`. The diagnostics view intentionally preserves both
 entries and does not dedupe.
+
+**A build stops with exit code 5:** `~/.aws/config` was changed outside
+awsconfd since the last build. The message lists what changed and where the
+backup is. See [`docs/drift.md`](docs/drift.md).
 
 **A build refuses with a validation error:** the message names the
 offending file, line, and rule (`docs/validation.md` has the fix for each).
@@ -427,6 +445,7 @@ commit both files together; `tests/check-checksum.sh` fails CI if they drift.
 - [`docs/numbering.md`](docs/numbering.md) - the scheme manifest
 - [`docs/watcher.md`](docs/watcher.md) - all four watcher layers
 - [`docs/validation.md`](docs/validation.md) - every rule and its fix
+- [`docs/drift.md`](docs/drift.md) - edits made outside awsconfd
 - [`docs/workbench.md`](docs/workbench.md) - using awsconfd as a workbench module
 
 ## License

@@ -8,6 +8,16 @@ All notable changes to awsconfd are documented here. The format follows
 
 ### Added
 
+- Drift detection. `build` keeps a copy of its output in
+  `~/.config/awsconfd/last-build.conf`. When `~/.aws/config` was changed
+  outside awsconfd since then (`aws configure`, `aws login`, Granted), the
+  build backs it up as `config.awsconfd-drift.N`, lists the sections and keys
+  that changed, and stops with the new exit code 5. `build --force` backs up
+  and rebuilds. See `docs/drift.md`.
+- `status` shows drift, and `status --check` and `doctor` exit 5 on drift.
+- The shell hook prints a one-line warning, once per edit, when
+  `~/.aws/config` was changed outside awsconfd.
+
 - workbench integration. After `wb add awsconfd https://github.com/GingerGraham/awsconfd.git`
   you get an `awsconfd` shell function, the prompt-time rebuild hook, tab
   completion for subcommands, flags and fragment names, and
@@ -28,6 +38,12 @@ All notable changes to awsconfd are documented here. The format follows
 - `uninstall` on a copy managed by workbench says to use `wb remove awsconfd`.
 
 ### Fixed
+
+- `build` overwrote edits that native AWS CLI commands made to
+  `~/.aws/config` with no backup. It now stops and reports them.
+- `add-sso`, `add-profile`, `apply`, `enable`, `disable` and `migrate` refuse
+  with exit code 5, before changing any fragment, when `~/.aws/config` has
+  drifted.
 
 - `migrate --dry-run` performed a real migration. It now previews and writes
   nothing.
