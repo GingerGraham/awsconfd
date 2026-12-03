@@ -1526,9 +1526,23 @@ section "Drift detection (plan P1)"
 # aws login, Granted) since the last build. These tests make the edits by
 # hand the way the AWS CLI does: rewrite a value in place, or append.
 
-# drift_setup - init, one profile fragment with a nested block, one build.
+# set_drift_mode <capture|refuse|overwrite> - the drift setting in
+# scheme.conf.
+set_drift_mode() {
+    local scheme="${XDG_CONFIG_HOME}/awsconfd/scheme.conf"
+    awk -v mode="$1" '
+        /^drift[ \t]*=/ { next }
+        { print }
+        /^\[awsconfd\]/ { print "drift = " mode }
+    ' "$scheme" > "${_case_dir}/scheme.tmp"
+    cat "${_case_dir}/scheme.tmp" > "$scheme"
+}
+
+# drift_setup [mode] - init, one profile fragment with a nested block, one
+# build. The P1 tests run with drift = refuse, the behaviour they cover.
 drift_setup() {
     "$BIN" init -y >/dev/null 2>&1
+    set_drift_mode "${1:-refuse}"
     cat > "$CONFIG_D/200-p.conf" << 'FRAG'
 [profile p]
 region = eu-west-2
@@ -1723,6 +1737,7 @@ fi
 
 setup_case "drift_no_provenance"
 "$BIN" init -y >/dev/null 2>&1
+set_drift_mode refuse
 cat > "$CONFIG_D/200-p.conf" << 'FRAG'
 [profile p]
 region = eu-west-2
@@ -1807,6 +1822,385 @@ hook_out="$(PATH="${hook_bin}:${PATH}" bash -c "$hook_code"'
 _awsconfd_hook' 2>&1)"
 assert_eq "hook is silent when the live file was replaced by a hand-written one" "" "$hook_out"
 assert_eq "hook doesn't rebuild over a hand-written replacement" "$hand" "$(cat "$AWSCONFD_CONFIG_FILE")"
+
+# =============================================================================
+section "Drift capture (plan P2)"
+# =============================================================================
+# The default drift mode is capture: build copies edits made outside
+# awsconfd into the fragments, then rebuilds. These tests make the edits
+# the way native commands do: aws configure set rewrites a value in place,
+# aws login adds keys to a profile, aws configure sso appends sections at
+# the end of the file with no blank line before them.
+
+# fragment_bytes - every fragment's name and content, for "nothing changed"
+# checks.
+fragment_bytes() {
+    local f
+    for f in "$CONFIG_D"/*.conf; do
+        printf '== %s\n' "$(basename "$f")"
+        cat "$f"
+    done
+}
+
+no_drift_backup() {
+    [[ ! -e "${AWSCONFD_CONFIG_FILE}.awsconfd-drift.1" ]] && echo 0 || echo 1
+}
+
+setup_case "capture_default_mode"
+"$BIN" init -y >/dev/null 2>&1
+scheme_text="$(cat "${XDG_CONFIG_HOME}/awsconfd/scheme.conf")"
+assert_contains "init seeds drift = capture" "$scheme_text" "drift   = capture"
+assert_contains "init seeds the captured fragment's prefix" "$scheme_text" "950 = captured"
+out="$("$BIN" status 2>&1)"
+assert_contains "status shows the drift mode" "$out" "drift mode:        capture"
+
+setup_case "capture_key_change"
+drift_setup capture
+live_replace "region = eu-west-2" "region = us-east-1"
+edited="$(cat "$AWSCONFD_CONFIG_FILE")"
+out="$("$BIN" build 2>&1)"; rc=$?
+assert_exit "capture: build exits 0 after a key change" "0" "$rc"
+assert_contains "capture: build says what it captured" "$out" "captured key:    [profile p] region -> 200-p.conf"
+assert_eq "capture: the changed key is written into its fragment, in place" \
+    "$(printf '[profile p]\nregion = us-east-1\ns3 =\n    max_concurrent_requests = 20')" "$(cat "$CONFIG_D/200-p.conf")"
+assert_eq "capture: the live file is backed up before the rebuild" "$edited" "$(cat "${AWSCONFD_CONFIG_FILE}.awsconfd-drift.1" 2>/dev/null)"
+assert_eq "capture: the rebuilt file keeps the edit" "region = us-east-1" "$(grep '^region' "$AWSCONFD_CONFIG_FILE")"
+"$BIN" status --check
+assert_exit "capture: status --check is 0 afterwards" "0" "$?"
+
+setup_case "capture_aws_login_edit"
+drift_setup capture
+# aws login adds login_session, and region if it was missing, after the
+# last key line of the profile.
+printf 'login_session = arn:aws:iam::111111111111:user/me\nregion_hint = x\n' >> "$AWSCONFD_CONFIG_FILE"
+"$BIN" build --quiet >/dev/null 2>&1
+assert_exit "capture: build exits 0 after an aws login-style edit" "0" "$?"
+assert_eq "capture: added keys go after the last key of the section" \
+    "$(printf '[profile p]\nregion = eu-west-2\ns3 =\n    max_concurrent_requests = 20\nlogin_session = arn:aws:iam::111111111111:user/me\nregion_hint = x')" \
+    "$(cat "$CONFIG_D/200-p.conf")"
+
+setup_case "capture_aws_configure_sso_edit"
+drift_setup capture
+printf '[sso-session corp]\nsso_start_url = https://d-1.awsapps.com/start\nsso_region = eu-west-2\nsso_registration_scopes = sso:account:access\n[profile corp-admin]\nsso_session = corp\nsso_account_id = 111111111111\nsso_role_name = Admin\nregion = eu-west-2\n' >> "$AWSCONFD_CONFIG_FILE"
+out="$("$BIN" build 2>&1)"; rc=$?
+assert_exit "capture: build exits 0 after an aws configure sso-style edit" "0" "$rc"
+assert_contains "capture: the sso-session goes to the sso-sessions fragment" "$(cat "$CONFIG_D/010-sso.conf" 2>/dev/null)" "[sso-session corp]"
+corp_range="$(grep '= corp$' "${XDG_CONFIG_HOME}/awsconfd/scheme.conf" | awk '{print $1}')"
+assert_true "capture: the session gets a profile range in scheme.conf" "$([[ -n $corp_range ]] && echo 0 || echo 1)"
+corp_file="$(cd "$CONFIG_D" && ls -- *-corp-admin.conf 2>/dev/null)"
+corp_prefix="${corp_file%%-*}"
+assert_true "capture: the profile goes to a new fragment in its session's range" \
+    "$([[ -n $corp_prefix && $((10#$corp_prefix)) -ge $((10#${corp_range%%-*})) && $((10#$corp_prefix)) -le $((10#${corp_range##*-})) ]] && echo 0 || echo 1)"
+assert_eq "capture: the captured profile keeps its keys" \
+    "$(printf '[profile corp-admin]\nsso_session = corp\nsso_account_id = 111111111111\nsso_role_name = Admin\nregion = eu-west-2')" \
+    "$(cat "$CONFIG_D/${corp_file}" 2>/dev/null)"
+"$BIN" doctor >/dev/null 2>&1
+assert_exit "capture: doctor passes on the captured tree" "0" "$?"
+
+setup_case "capture_nested_block"
+drift_setup capture
+live_replace "max_concurrent_requests = 20" "max_concurrent_requests = 30"
+printf 'cli_pager =\n' >> "$AWSCONFD_CONFIG_FILE"
+printf '[profile n]\nregion = eu-west-1\ns3 =\n    addressing_style = path\n' >> "$AWSCONFD_CONFIG_FILE"
+"$BIN" build --quiet >/dev/null 2>&1
+assert_exit "capture: build exits 0 after nested edits" "0" "$?"
+assert_eq "capture: a changed nested key is written with its block" \
+    "$(printf '[profile p]\nregion = eu-west-2\ns3 =\n    max_concurrent_requests = 30\ncli_pager =')" "$(cat "$CONFIG_D/200-p.conf")"
+assert_eq "capture: a new section keeps its nested block" \
+    "$(printf '[profile n]\nregion = eu-west-1\ns3 =\n    addressing_style = path')" "$(cat "$CONFIG_D/950-captured.conf" 2>/dev/null)"
+
+setup_case "capture_unplaced_section"
+drift_setup capture
+printf '[services local]\ns3 =\n    endpoint_url = http://localhost:4566\n[profile plain]\nregion = eu-west-1\n' >> "$AWSCONFD_CONFIG_FILE"
+"$BIN" build --quiet >/dev/null 2>&1
+assert_exit "capture: build exits 0 after adding a services section" "0" "$?"
+assert_eq "capture: sections with no other home go to 950-captured.conf" \
+    "$(printf '[services local]\ns3 =\n    endpoint_url = http://localhost:4566\n\n[profile plain]\nregion = eu-west-1')" \
+    "$(cat "$CONFIG_D/950-captured.conf" 2>/dev/null)"
+
+setup_case "capture_registers_captured_label"
+drift_setup capture
+scheme="${XDG_CONFIG_HOME}/awsconfd/scheme.conf"
+grep -v '^950 = captured' "$scheme" > "${_case_dir}/scheme.tmp"
+cat "${_case_dir}/scheme.tmp" > "$scheme"
+printf '[profile plain]\nregion = eu-west-1\n' >> "$AWSCONFD_CONFIG_FILE"
+"$BIN" build --quiet >/dev/null 2>&1
+assert_contains "capture: an older scheme.conf gains 950 = captured" "$(cat "$scheme")" "950 = captured"
+
+setup_case "capture_removal_blocks"
+drift_setup capture
+printf '[profile q]\nregion = eu-west-2\noutput = json\n' > "$CONFIG_D/210-q.conf"
+"$BIN" build --quiet >/dev/null 2>&1
+awk '!/^output = json$/' "$AWSCONFD_CONFIG_FILE" > "${_case_dir}/live.tmp"
+cat "${_case_dir}/live.tmp" > "$AWSCONFD_CONFIG_FILE"
+live_replace "region = eu-west-2" "region = us-east-1"
+edited="$(cat "$AWSCONFD_CONFIG_FILE")"
+before="$(fragment_bytes)"
+out="$("$BIN" build 2>&1)"; rc=$?
+assert_exit "capture: a removed key stops the build" "5" "$rc"
+assert_contains "capture: the report names the removal and the fix" "$out" "key removed:     [profile q] output  (apply with: awsconfd capture --accept-removals)"
+assert_eq "capture: a blocked capture changes no fragment, not even the capturable part" "$before" "$(fragment_bytes)"
+assert_eq "capture: a blocked build leaves the live file alone" "$edited" "$(cat "$AWSCONFD_CONFIG_FILE")"
+assert_eq "capture: a blocked build backs the live file up" "$edited" "$(cat "${AWSCONFD_CONFIG_FILE}.awsconfd-drift.1" 2>/dev/null)"
+"$BIN" status --check
+assert_exit "capture: status --check is 5 while blocked" "5" "$?"
+out="$("$BIN" status 2>&1)"
+assert_contains "capture: status says what the next build is waiting on" "$out" "The next build stops until these are decided:"
+out="$("$BIN" capture --accept-removals 2>&1)"; rc=$?
+assert_exit "capture --accept-removals exits 0" "0" "$rc"
+assert_eq "capture --accept-removals removes the key and captures the rest" \
+    "$(printf '[profile q]\nregion = us-east-1')" "$(cat "$CONFIG_D/210-q.conf")"
+"$BIN" status --check
+assert_exit "capture --accept-removals leaves no drift" "0" "$?"
+
+setup_case "capture_section_removed"
+drift_setup capture
+awk '/^\[profile p\]/{skip=1; next} /^\[/{skip=0} !skip' "$AWSCONFD_CONFIG_FILE" > "${_case_dir}/live.tmp"
+cat "${_case_dir}/live.tmp" > "$AWSCONFD_CONFIG_FILE"
+out="$("$BIN" build 2>&1)"; rc=$?
+assert_exit "capture: a removed section stops the build" "5" "$rc"
+assert_contains "capture: the report names the removed section" "$out" "section removed: [profile p]"
+"$BIN" capture --accept-removals >/dev/null 2>&1
+assert_exit "capture --accept-removals applies a removed section" "0" "$?"
+if grep -q 'profile p' "$CONFIG_D/200-p.conf"; then
+    fail "capture --accept-removals deletes the section from its fragment"
+else
+    pass "capture --accept-removals deletes the section from its fragment"
+fi
+
+setup_case "capture_conflict"
+drift_setup capture
+live_replace "region = eu-west-2" "region = us-east-1"
+sed 's/^region = eu-west-2/region = ap-south-1/' "$CONFIG_D/200-p.conf" > "${_case_dir}/frag.tmp"
+cat "${_case_dir}/frag.tmp" > "$CONFIG_D/200-p.conf"
+before="$(fragment_bytes)"
+out="$("$BIN" build 2>&1)"; rc=$?
+assert_exit "capture: a section changed in both places stops the build" "5" "$rc"
+assert_contains "capture: the report names the conflict" "$out" "conflict:        [profile p] changed in both"
+assert_eq "capture: a conflict changes no fragment" "$before" "$(fragment_bytes)"
+"$BIN" capture --prefer fragments >/dev/null 2>&1
+assert_exit "capture --prefer fragments exits 0" "0" "$?"
+assert_eq "capture --prefer fragments keeps the fragment" "$before" "$(fragment_bytes)"
+assert_eq "capture --prefer fragments rebuilds from the fragment" "region = ap-south-1" "$(grep '^region' "$AWSCONFD_CONFIG_FILE")"
+
+setup_case "capture_conflict_prefer_live"
+drift_setup capture
+live_replace "region = eu-west-2" "region = us-east-1"
+sed 's/^region = eu-west-2/region = ap-south-1/' "$CONFIG_D/200-p.conf" > "${_case_dir}/frag.tmp"
+cat "${_case_dir}/frag.tmp" > "$CONFIG_D/200-p.conf"
+"$BIN" capture --prefer live >/dev/null 2>&1
+assert_exit "capture --prefer live exits 0" "0" "$?"
+assert_eq "capture --prefer live takes the live section" \
+    "$(printf '[profile p]\nregion = us-east-1\ns3 =\n    max_concurrent_requests = 20')" "$(cat "$CONFIG_D/200-p.conf")"
+
+setup_case "capture_same_change_both_sides"
+drift_setup capture
+live_replace "region = eu-west-2" "region = us-east-1"
+sed 's/^region = eu-west-2/region = us-east-1/' "$CONFIG_D/200-p.conf" > "${_case_dir}/frag.tmp"
+cat "${_case_dir}/frag.tmp" > "$CONFIG_D/200-p.conf"
+"$BIN" build --quiet >/dev/null 2>&1
+assert_exit "capture: the same change in both places is not a conflict" "0" "$?"
+
+setup_case "capture_credentials_never_captured"
+drift_setup capture
+printf 'aws_access_key_id = AKIAEXAMPLE\n' >> "$AWSCONFD_CONFIG_FILE"
+edited="$(cat "$AWSCONFD_CONFIG_FILE")"
+out="$("$BIN" build 2>&1)"; rc=$?
+assert_exit "capture: a credential key doesn't stop the build" "0" "$rc"
+assert_contains "capture: a credential key is reported, not captured" "$out" "not captured:    [profile p] aws_access_key_id is a credential"
+if grep -rq 'aws_access_key_id' "$CONFIG_D"; then
+    fail "capture: a credential key never reaches a fragment"
+else
+    pass "capture: a credential key never reaches a fragment"
+fi
+assert_eq "capture: the backup still holds the credential key" "$edited" "$(cat "${AWSCONFD_CONFIG_FILE}.awsconfd-drift.1" 2>/dev/null)"
+if [[ "$out" == *AKIAEXAMPLE* ]]; then
+    fail "capture: the credential value isn't printed"
+else
+    pass "capture: the credential value isn't printed"
+fi
+
+setup_case "capture_comment_only"
+drift_setup capture
+printf '# a note\n' >> "$AWSCONFD_CONFIG_FILE"
+before="$(fragment_bytes)"
+out="$("$BIN" build 2>&1)"; rc=$?
+assert_exit "capture: a comment-only edit doesn't stop the build" "0" "$rc"
+assert_contains "capture: a comment-only edit is reported as nothing to capture" "$out" "had nothing to capture"
+assert_eq "capture: a comment-only edit changes no fragment" "$before" "$(fragment_bytes)"
+assert_true "capture: a comment-only edit is backed up" "$([[ -f "${AWSCONFD_CONFIG_FILE}.awsconfd-drift.1" ]] && echo 0 || echo 1)"
+
+setup_case "capture_dry_run"
+drift_setup capture
+live_replace "region = eu-west-2" "region = us-east-1"
+printf '[profile plain]\nregion = eu-west-1\n' >> "$AWSCONFD_CONFIG_FILE"
+edited="$(cat "$AWSCONFD_CONFIG_FILE")"
+before="$(fragment_bytes)"
+scheme_before="$(cat "${XDG_CONFIG_HOME}/awsconfd/scheme.conf")"
+out="$("$BIN" build --dry-run 2>&1)"; rc=$?
+assert_exit "build --dry-run exits 0 when capture would succeed" "0" "$rc"
+assert_contains "build --dry-run lists what it would capture" "$out" "captured key:    [profile p] region -> 200-p.conf"
+out="$("$BIN" capture --dry-run 2>&1)"; rc=$?
+assert_exit "capture --dry-run exits 0" "0" "$rc"
+assert_contains "capture --dry-run lists the new section" "$out" "captured section: [profile plain] -> 950-captured.conf"
+assert_eq "capture dry-runs change no fragment" "$before" "$(fragment_bytes)"
+assert_eq "capture dry-runs leave the live file alone" "$edited" "$(cat "$AWSCONFD_CONFIG_FILE")"
+assert_eq "capture dry-runs leave scheme.conf alone" "$scheme_before" "$(cat "${XDG_CONFIG_HOME}/awsconfd/scheme.conf")"
+assert_true "capture dry-runs take no backup" "$(no_drift_backup)"
+awk '!/^region = us-east-1$/' "$AWSCONFD_CONFIG_FILE" > "${_case_dir}/live.tmp"
+cat "${_case_dir}/live.tmp" > "$AWSCONFD_CONFIG_FILE"
+"$BIN" build --dry-run >/dev/null 2>&1
+assert_exit "build --dry-run exits 5 when capture would be blocked" "5" "$?"
+assert_true "a blocked dry-run takes no backup" "$(no_drift_backup)"
+
+setup_case "capture_command_basics"
+drift_setup capture
+out="$("$BIN" capture 2>&1)"; rc=$?
+assert_exit "capture with no drift exits 0" "0" "$rc"
+assert_contains "capture with no drift says so" "$out" "nothing to capture"
+"$BIN" capture --prefer sideways >/dev/null 2>&1
+assert_exit "capture --prefer rejects an unknown value" "2" "$?"
+"$BIN" capture --bogus >/dev/null 2>&1
+assert_exit "capture rejects an unknown option" "2" "$?"
+
+setup_case "capture_refuse_mode_still_captures_on_request"
+drift_setup refuse
+live_replace "region = eu-west-2" "region = us-east-1"
+"$BIN" build --quiet >/dev/null 2>&1
+assert_exit "drift = refuse: build still stops" "5" "$?"
+"$BIN" capture >/dev/null 2>&1
+assert_exit "drift = refuse: an explicit capture works" "0" "$?"
+assert_contains "drift = refuse: capture wrote the fragment" "$(cat "$CONFIG_D/200-p.conf")" "region = us-east-1"
+
+setup_case "capture_overwrite_mode"
+drift_setup overwrite
+built="$(cat "$AWSCONFD_CONFIG_FILE")"
+live_replace "region = eu-west-2" "region = us-east-1"
+edited="$(cat "$AWSCONFD_CONFIG_FILE")"
+out="$("$BIN" build 2>&1)"; rc=$?
+assert_exit "drift = overwrite: build exits 0" "0" "$rc"
+assert_eq "drift = overwrite: build rebuilds from the fragments" "$built" "$(cat "$AWSCONFD_CONFIG_FILE")"
+assert_eq "drift = overwrite: the edit is backed up" "$edited" "$(cat "${AWSCONFD_CONFIG_FILE}.awsconfd-drift.1" 2>/dev/null)"
+assert_contains "drift = overwrite: build says so" "$out" "drift = overwrite"
+
+setup_case "capture_unknown_mode"
+drift_setup sideways
+live_replace "region = eu-west-2" "region = us-east-1"
+out="$("$BIN" build 2>&1)"; rc=$?
+assert_exit "an unknown drift mode falls back to capture" "0" "$rc"
+assert_contains "an unknown drift mode warns" "$out" "unknown drift = sideways"
+
+setup_case "capture_before_fragment_commands"
+drift_setup capture
+live_replace "region = eu-west-2" "region = us-east-1"
+"$BIN" add-profile r --type static --region eu-west-2 --output json --file 220-r.conf --non-interactive >/dev/null 2>&1
+assert_exit "capture mode: add-profile captures first, then runs" "0" "$?"
+assert_contains "capture mode: the edit reached its fragment" "$(cat "$CONFIG_D/200-p.conf")" "region = us-east-1"
+assert_contains "capture mode: add-profile wrote its own fragment" "$(cat "$CONFIG_D/220-r.conf" 2>/dev/null)" "[profile r]"
+assert_eq "capture mode: the live file keeps the edit" "region = us-east-1" "$(grep -m1 '^region' "$AWSCONFD_CONFIG_FILE")"
+awk '/^\[profile r\]/{skip=1; next} /^\[/{skip=0} !skip' "$AWSCONFD_CONFIG_FILE" > "${_case_dir}/live.tmp"
+cat "${_case_dir}/live.tmp" > "$AWSCONFD_CONFIG_FILE"
+before="$(fragment_bytes)"
+"$BIN" disable 220 >/dev/null 2>&1
+assert_exit "capture mode: a removal still makes fragment commands refuse" "5" "$?"
+assert_eq "capture mode: the refused command changes no fragment" "$before" "$(fragment_bytes)"
+
+setup_case "capture_staleness"
+drift_setup capture
+sleep 1.1
+live_replace "region = eu-west-2" "region = us-east-1"
+out="$("$BIN" status 2>&1)"
+assert_contains "status reports a native edit as stale" "$out" "staleness:         STALE"
+"$BIN" build --quiet >/dev/null 2>&1
+out="$("$BIN" status 2>&1)"
+assert_contains "status is up to date after the capture" "$out" "staleness:         up to date"
+
+setup_case "capture_hook_no_tty"
+drift_setup capture
+hook_bin="${_case_dir}/bin"
+mkdir -p "$hook_bin"
+ln -sf "$BIN" "${hook_bin}/awsconfd"
+hook_code="$("$BIN" hook bash)"
+sleep 1.1
+printf 'login_session = arn:aws:iam::111111111111:user/me\n' >> "$AWSCONFD_CONFIG_FILE"
+hook_out="$(PATH="${hook_bin}:${PATH}" bash -c "$hook_code"'
+_awsconfd_hook; echo "--prompt--"; _awsconfd_hook' < /dev/null 2>&1)"
+first="${hook_out%%--prompt--*}"
+assert_contains "hook: a native edit is captured at the next prompt" "$first" "captured 1 edit(s) made outside awsconfd"
+assert_eq "hook: the capture message is one line" "1" "$(printf '%s' "$first" | grep -c .)"
+assert_eq "hook: the next prompt is silent" "" "${hook_out#*--prompt--}"
+assert_contains "hook: the edit reached its fragment" "$(cat "$CONFIG_D/200-p.conf")" "login_session = arn:aws:iam::111111111111:user/me"
+sleep 1.1
+awk '!/^region = eu-west-2$/' "$AWSCONFD_CONFIG_FILE" > "${_case_dir}/live.tmp"
+cat "${_case_dir}/live.tmp" > "$AWSCONFD_CONFIG_FILE"
+hook_out="$(PATH="${hook_bin}:${PATH}" bash -c "$hook_code"'
+_awsconfd_hook; echo "--prompt--"; _awsconfd_hook' < /dev/null 2>&1)"
+first="${hook_out%%--prompt--*}"
+assert_contains "hook: a removal warns once instead of capturing" "$first" "was changed outside awsconfd and was not rebuilt"
+assert_eq "hook: the removal warning is not repeated" "" "${hook_out#*--prompt--}"
+
+setup_case "capture_no_rebuild_loop"
+drift_setup capture
+printf 'login_session = arn:aws:iam::111111111111:user/me\n' >> "$AWSCONFD_CONFIG_FILE"
+"$BIN" build --quiet >/dev/null 2>&1
+reference="${_case_dir}/reference"
+sleep 1.1
+touch "$reference"
+sleep 1.1
+# What the watcher does next: the build's own write fires the path unit,
+# which runs build again. That build must not write.
+"$BIN" build --quiet >/dev/null 2>&1
+assert_exit "a build after a capture build exits 0" "0" "$?"
+assert_true "a build after a capture build doesn't write the live file" \
+    "$([[ ! $AWSCONFD_CONFIG_FILE -nt $reference ]] && echo 0 || echo 1)"
+assert_true "a build after a capture build takes no second backup" \
+    "$([[ ! -e "${AWSCONFD_CONFIG_FILE}.awsconfd-drift.2" ]] && echo 0 || echo 1)"
+
+setup_case "capture_watch_unit_watches_config"
+"$BIN" init -y >/dev/null 2>&1
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    printf '  [SKIP] systemd path unit test: macOS takes the launchd path\n'
+else
+    _fakebin="${_case_dir}/fakebin"
+    mkdir -p "$_fakebin"
+    cat > "$_fakebin/systemctl" << 'STUB'
+#!/bin/sh
+case "$*" in
+    "--user is-system-running") echo running ;;
+esac
+exit 0
+STUB
+    chmod +x "$_fakebin/systemctl"
+    PATH="${_fakebin}:${PATH}" XDG_RUNTIME_DIR="${_case_dir}/no-runtime-dir" "$BIN" watch --install >/dev/null 2>&1
+    path_unit="${XDG_CONFIG_HOME}/systemd/user/awsconfd-build.path"
+    assert_contains "the path unit watches the live config file" "$(cat "$path_unit" 2>/dev/null)" "PathChanged=${AWSCONFD_CONFIG_FILE}"
+    assert_contains "the path unit still watches config.d" "$(cat "$path_unit" 2>/dev/null)" "PathChanged=${CONFIG_D}"
+fi
+
+setup_case "capture_migrate_keeps_drift_setting"
+"$BIN" init -y >/dev/null 2>&1
+cat > "${XDG_CONFIG_HOME}/awsconfd/scheme.conf" << 'SCHEME'
+[awsconfd]
+version = 1
+strict  = false
+drift   = refuse
+
+[scheme]
+00 = defaults
+10 = sso-sessions
+95 = captured
+99 = imported
+SCHEME
+rm -f "$CONFIG_D"/*.conf
+printf '[profile plain]\nregion = eu-west-1\n' > "$CONFIG_D/95-captured.conf"
+"$BIN" build --quiet >/dev/null 2>&1
+"$BIN" migrate --yes >/dev/null 2>&1
+assert_exit "migrate exits 0 on a legacy tree with a captured fragment" "0" "$?"
+scheme_text="$(cat "${XDG_CONFIG_HOME}/awsconfd/scheme.conf")"
+assert_contains "migrate keeps the drift setting" "$scheme_text" "drift   = refuse"
+assert_contains "migrate maps the captured label to 950" "$scheme_text" "950 = captured"
+assert_true "migrate renames 95-captured.conf to 950-captured.conf" \
+    "$([[ -f "$CONFIG_D/950-captured.conf" ]] && echo 0 || echo 1)"
 
 # =============================================================================
 printf '\n=== Summary ===\n'

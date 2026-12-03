@@ -6,6 +6,43 @@ All notable changes to awsconfd are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Drift capture. When `~/.aws/config` was changed outside awsconfd
+  (`aws configure set`, `aws configure sso`, `aws login`, Granted), `build`
+  now copies the edits into the fragments and then rebuilds, instead of
+  stopping. Changed and added keys go into the fragment that holds their
+  section, new sessions and SSO profiles go where `add-sso` and
+  `add-profile` would put them, and other new sections go to
+  `950-captured.conf`. The live file is backed up as
+  `config.awsconfd-drift.N` first. See `docs/drift.md`.
+- `awsconfd capture [--accept-removals] [--prefer live|fragments] [--dry-run]`
+  applies the edits capture never applies by itself: removed keys and
+  sections, and sections changed both in `~/.aws/config` and in the
+  fragments.
+- A `drift` setting in `scheme.conf`: `capture` (the default), `refuse`
+  (stop on drift, as in 0.3.1) or `overwrite` (back up and rebuild, as
+  `build --force`).
+- `init` seeds `drift = capture` and `950 = captured` in `scheme.conf`;
+  `migrate` keeps the `drift` setting and renames `95-captured.conf` to
+  `950-captured.conf`.
+- The systemd path unit and the launchd agent also watch `~/.aws/config`,
+  so a native edit is captured without waiting for a prompt. Run
+  `awsconfd watch --install` again to update existing units; `watch --status`
+  says when they need it.
+- workbench: tab completion for `capture` and its options.
+
+### Changed
+
+- `build` exits 5 on drift only when capture needs a decision (a removal or
+  a conflict), or with `drift = refuse`. Credential keys are never captured.
+  Comment-only edits are backed up and not kept.
+- With `drift = capture`, `add-sso`, `add-profile`, `apply`, `enable`,
+  `disable` and `migrate` capture and rebuild first instead of refusing.
+  They still refuse, changing nothing, when capture needs a decision.
+- `status` shows the drift mode and what the next build will capture or is
+  waiting on, and counts a live file edited after the last build as stale.
+
 ## [0.3.1] - 2026-12-02
 
 ### Added

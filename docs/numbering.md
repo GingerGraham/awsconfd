@@ -16,12 +16,15 @@ strict  = false
 [scheme]
 000 = defaults
 010 = sso-sessions
+950 = captured
 990-999 = imported
 ```
 
 `000` and `010` are a convention, not a requirement - `init` writes them
-because `000-defaults.conf` and `010-sso.conf` are the managed defaults, and
-`990-999` is reserved for imported or migrated material. Everything past that
+because `000-defaults.conf` and `010-sso.conf` are the managed defaults.
+`950` is `950-captured.conf`, where drift capture puts sections that have
+no other home (see [`drift.md`](drift.md)), and `990-999` is reserved for
+imported or migrated material. Everything past that
 is yours to define. A realistic manifest for
 someone with a personal AWS org plus a couple of client orgs might look
 like:
@@ -34,6 +37,7 @@ like:
 210-219 = client-a
 220-229 = client-b
 350     = one-off-audit-account
+950     = captured
 990-999 = imported
 ```
 

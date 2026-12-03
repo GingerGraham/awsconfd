@@ -773,6 +773,11 @@ _config_stale() {
     for f in "$d"/*.conf; do
         [[ $f -nt $marker ]] && return 0
     done
+    # Edited outside awsconfd since the last build (plan P2): the next
+    # build captures the edit.
+    if [[ $c -nt $marker ]] && _have_build_snapshot && _is_generated_file "$c"; then
+        return 0
+    fi
     return 1
 }
 
@@ -980,8 +985,8 @@ _drift_explain() {
 
 _drift_resolution_hint() {
     printf '  These changes are not in any fragment, so a rebuild would lose them.\n'
-    printf '  To keep them, copy them into a fragment in %s.\n' "$(_display_path "$AWSCONFD_CONFIG_DIR")"
-    printf "  Then run '%s build --force'. It backs up %s first.\n" "$PROG" "$(_display_path "$AWSCONFD_CONFIG_FILE")"
+    printf "  To keep them, run '%s capture', or copy them into a fragment in %s.\n" "$PROG" "$(_display_path "$AWSCONFD_CONFIG_DIR")"
+    printf "  To discard them, run '%s build --force'. It backs up %s first.\n" "$PROG" "$(_display_path "$AWSCONFD_CONFIG_FILE")"
     return 0
 }
 
@@ -992,6 +997,34 @@ _drift_resolution_hint() {
 _refuse_if_drift() {
     local cmd="$1"
     _drift_detected || return 0
+    if [[ "$(_drift_mode)" == "capture" ]]; then
+        # Capture the edits and rebuild first, so the command starts from a
+        # live file that matches its fragments. Under --dry-run, only check
+        # that capture would go through.
+        local rc=0
+        if [[ $DRY_RUN -eq 1 ]]; then
+            _capture_preview || rc=$?
+            if [[ $rc -eq 0 ]]; then
+                _info "dry-run: ${cmd} would first capture edits made outside ${PROG}:"
+                _capture_print_report
+                return 0
+            fi
+            _err "${cmd}: refused, nothing was changed"
+            if [[ $rc -eq $EXIT_DRIFT ]]; then
+                _capture_blocked_explain
+            fi
+            return 1
+        fi
+        # In a subshell: build's helpers set globals (and some of the
+        # caller's variables, by bash's dynamic scoping) that the command
+        # still needs.
+        ( cmd_build ) || rc=$?
+        if [[ $rc -eq 0 ]]; then
+            return 0
+        fi
+        _err "${cmd}: refused, nothing was changed"
+        return 1
+    fi
     _err "${cmd}: refused, nothing was changed"
     _drift_explain
     return 1
@@ -1033,6 +1066,750 @@ _drift_hook_notice() {
     fi
     printf '%s\n' "$current" > "$notified"
     _warn "$(_display_path "$AWSCONFD_CONFIG_FILE") was changed outside ${PROG} and was not rebuilt; run '${PROG} status' for details"
+    return 0
+}
+
+# =============================================================================
+# DRIFT CAPTURE (plan P2)
+# =============================================================================
+# Capture copies edits made outside awsconfd back into the fragments, so a
+# rebuild keeps them. It compares three files, section by section and key
+# by key:
+#
+#   B  the last build (last-build.conf)
+#   L  the live config file, as native commands left it
+#   N  a fresh build of the current fragments
+#
+# A section changed in L since B is captured, unless the fragments changed
+# it too (a conflict). Comment and whitespace changes are ignored. Removals
+# and conflicts are never applied unless asked for, and the credential keys
+# are never captured. Capture is all or nothing: if anything blocks it,
+# nothing is written.
+#
+# The drift setting in scheme.conf picks what build does on drift:
+#   capture    capture, then rebuild (the default)
+#   refuse     stop with exit 5, as before P2
+#   overwrite  back up the live file and rebuild, as `build --force`
+
+readonly CAPTURED_LABEL="captured"
+readonly CAPTURED_PREFIX_MODERN="950"
+readonly CAPTURED_PREFIX_LEGACY="95"
+CAPTURE_FS="$(printf '\037')"
+readonly CAPTURE_FS
+
+# Set by `awsconfd capture`; build always runs with the defaults.
+CAPTURE_ACCEPT_REMOVALS=0
+CAPTURE_PREFER=""
+# Set by cmd_capture after it has captured: the build that follows rebuilds
+# over the live file instead of capturing again.
+_BUILD_DRIFT_RESOLVED=0
+# Filled by _capture_run: the report lines, and the number of sections and
+# keys captured.
+CAPTURE_REPORT=()
+CAPTURE_COUNT=0
+
+# Prints the drift mode: capture, refuse or overwrite. An unknown value in
+# scheme.conf warns and counts as capture.
+SCHEME_DRIFT_MODE="capture"
+SCHEME_DRIFT_DECLARED=""
+_drift_mode() {
+    _scheme_load || true
+    if [[ -n $SCHEME_DRIFT_DECLARED && $SCHEME_DRIFT_DECLARED != "$SCHEME_DRIFT_MODE" ]]; then
+        _warn "scheme.conf: unknown drift = ${SCHEME_DRIFT_DECLARED} (expected capture, refuse or overwrite); using capture"
+    fi
+    printf '%s\n' "$SCHEME_DRIFT_MODE"
+    return 0
+}
+
+# _capture_plan <last-build> <live> <new-build> <work-dir>
+# Writes <work-dir>/plan, one tab-separated operation per line:
+#   op US section US header US key US body-file
+# where US is the ASCII unit separator (octal 037). A tab would not do:
+# `read` merges runs of whitespace separators, so an empty field would
+# shift the ones after it.
+# and writes each section or key body that an operation needs to its own
+# file in <work-dir>. Operations:
+#   add-section      a section new in L
+#   set-key          a key added or changed in L (with its nested lines)
+#   remove-key       a key removed in L            (a removal)
+#   remove-section   a section removed in L        (a removal)
+#   conflict         L and the fragments both changed the section
+#   replace-section  conflict resolved with --prefer live
+#   drop-section     conflict resolved with --prefer live, removed in L
+#   keep-fragments   conflict resolved with --prefer fragments
+#   credential       a credential key in L; never captured
+#   unplaceable      a key above the first section; never captured
+# <header> is the section header as the fragments spell it, or as L does
+# for a new section.
+_capture_plan() {
+    local last_build="$1" live="$2" new_build="$3" work="$4"
+    awk -v work="$work" -v prefer="$CAPTURE_PREFER" '
+        function trim(s) {
+            sub(/^[ \t]+/, "", s)
+            sub(/[ \t\r]+$/, "", s)
+            return s
+        }
+        function is_credential(k) {
+            return (k == "aws_access_key_id" || k == "aws_secret_access_key" \
+                || k == "aws_session_token" || k == "aws_security_token")
+        }
+        function add_section(side, s, raw) {
+            if (!((side, s) in has_section)) {
+                has_section[side, s] = 1
+                header[side, s] = raw
+                section_count[side] = section_count[side] + 1
+                section_at[side, section_count[side]] = s
+            }
+        }
+        function add_key(side, s, k, v, line) {
+            if (!((side, s, k) in value)) {
+                key_count[side, s] = key_count[side, s] + 1
+                key_at[side, s, key_count[side, s]] = k
+                value[side, s, k] = v
+                raw[side, s, k] = line
+            } else {
+                # A repeated key: the last one wins, as in the AWS CLI.
+                value[side, s, k] = v
+                raw[side, s, k] = line
+            }
+        }
+        # Same keys with the same values, in any order.
+        function same_section(a, b, s,    i, k) {
+            if (((a, s) in has_section) != ((b, s) in has_section)) return 0
+            if (!((a, s) in has_section)) return 1
+            if (key_count[a, s] != key_count[b, s]) return 0
+            for (i = 1; i <= key_count[a, s]; i = i + 1) {
+                k = key_at[a, s, i]
+                if (!((b, s, k) in value)) return 0
+                if (value[a, s, k] != value[b, s, k]) return 0
+            }
+            return 1
+        }
+        function header_for(s) {
+            if (("N", s) in has_section) return header["N", s]
+            return header["L", s]
+        }
+        function new_body() {
+            body_number = body_number + 1
+            return work "/body." body_number
+        }
+        function emit(op, s, k, file) {
+            printf "%s\037%s\037%s\037%s\037%s\n", op, s, header_for(s), k, file > plan
+        }
+        # Writes the live version of section s, without credential keys.
+        function write_live_section(s,    file, i, k) {
+            file = new_body()
+            printf "[%s]\n", header["L", s] > file
+            for (i = 1; i <= key_count["L", s]; i = i + 1) {
+                k = key_at["L", s, i]
+                if (is_credential(k)) {
+                    emit("credential", s, k, "")
+                    continue
+                }
+                printf "%s\n", raw["L", s, k] > file
+            }
+            close(file)
+            return file
+        }
+        BEGIN {
+            plan = work "/plan"
+            printf "" > plan
+        }
+        FNR == 1 {
+            section = ""
+            parent = ""
+            if (FILENAME == ARGV[1]) side = "B"
+            else if (FILENAME == ARGV[2]) side = "L"
+            else side = "N"
+        }
+        {
+            line = $0
+            sub(/\r$/, "", line)
+            t = trim(line)
+            if (t == "" || substr(t, 1, 1) == "#" || substr(t, 1, 1) == ";") next
+            if (t ~ /^\[.*\]$/) {
+                raw_header = trim(substr(t, 2, length(t) - 2))
+                section = raw_header
+                gsub(/[ \t]+/, " ", section)
+                parent = ""
+                add_section(side, section, raw_header)
+                next
+            }
+            eq = index(t, "=")
+            if (eq > 0) {
+                k = trim(substr(t, 1, eq - 1))
+                v = trim(substr(t, eq + 1))
+            } else {
+                k = t
+                v = ""
+            }
+            if (line ~ /^[ \t]/ && parent != "") {
+                # A nested setting belongs to the key above it: the key and
+                # its nested lines are compared and captured as one unit.
+                value[side, section, parent] = value[side, section, parent] "\n" k "=" v
+                raw[side, section, parent] = raw[side, section, parent] "\n" line
+                next
+            }
+            parent = k
+            add_section(side, section, section)
+            add_key(side, section, k, v, line)
+        }
+        function plan_section(s,    i, k, file) {
+            if (same_section("B", "L", s)) return
+            if (same_section("L", "N", s)) return
+            if (s == "") {
+                for (i = 1; i <= key_count["L", s]; i = i + 1) {
+                    k = key_at["L", s, i]
+                    if (!(("B", s, k) in value) || value["B", s, k] != value["L", s, k]) {
+                        emit("unplaceable", s, k, "")
+                    }
+                }
+                return
+            }
+            if (!same_section("B", "N", s)) {
+                if (prefer == "live") {
+                    if (("L", s) in has_section) {
+                        emit("replace-section", s, "", write_live_section(s))
+                    } else {
+                        emit("drop-section", s, "", "")
+                    }
+                } else if (prefer == "fragments") {
+                    emit("keep-fragments", s, "", "")
+                } else {
+                    emit("conflict", s, "", "")
+                }
+                return
+            }
+            if (!(("B", s) in has_section)) {
+                emit("add-section", s, "", write_live_section(s))
+                return
+            }
+            if (!(("L", s) in has_section)) {
+                emit("remove-section", s, "", "")
+                return
+            }
+            for (i = 1; i <= key_count["L", s]; i = i + 1) {
+                k = key_at["L", s, i]
+                if ((("B", s, k) in value) && value["B", s, k] == value["L", s, k]) continue
+                if (is_credential(k)) {
+                    emit("credential", s, k, "")
+                    continue
+                }
+                file = new_body()
+                printf "%s\n", raw["L", s, k] > file
+                close(file)
+                emit("set-key", s, k, file)
+            }
+            for (i = 1; i <= key_count["B", s]; i = i + 1) {
+                k = key_at["B", s, i]
+                if (!(("L", s, k) in value)) emit("remove-key", s, k, "")
+            }
+        }
+        END {
+            for (j = 1; j <= section_count["L"]; j = j + 1) {
+                plan_section(section_at["L", j])
+            }
+            for (j = 1; j <= section_count["B"]; j = j + 1) {
+                s = section_at["B", j]
+                if (!(("L", s) in has_section)) plan_section(s)
+            }
+            close(plan)
+        }
+    ' "$last_build" "$live" "$new_build"
+    return 0
+}
+
+# _section_set_key <file> <header> <key> <unit-file>
+# Writes one key, with any nested lines under it, into a section. An
+# existing key and its nested lines are replaced in place. A new key goes
+# after the last key line of the section, before trailing blank and comment
+# lines, which is where `aws configure set` puts it.
+_section_set_key() {
+    local file="$1" header="$2" key="$3" unit_file="$4"
+    _section_extent "$file" "$header" || return 1
+    local n=${#LINES[@]}
+    local key_start="" key_end=""
+    local idx=$((SECTION_START + 1))
+    while [[ $idx -le $SECTION_END ]]; do
+        local line="${LINES[$((idx - 1))]}"
+        if [[ $line == "${line#[[:space:]]}" ]] && [[ $line =~ ^([A-Za-z0-9_.-]+)[[:space:]]*= ]]; then
+            if [[ -n $key_start ]]; then
+                break
+            fi
+            if [[ "${BASH_REMATCH[1]}" == "$key" ]]; then
+                key_start=$idx
+                key_end=$idx
+            fi
+        elif [[ -n $key_start && $line != "${line#[[:space:]]}" && -n "$(_trim "$line")" ]]; then
+            key_end=$idx
+        elif [[ -n $key_start ]]; then
+            break
+        fi
+        idx=$((idx + 1))
+    done
+
+    local skip_from skip_to insert_after
+    if [[ -n $key_start ]]; then
+        skip_from=$key_start
+        skip_to=$key_end
+        insert_after=$((key_start - 1))
+    else
+        skip_from=0
+        skip_to=-1
+        insert_after=$SECTION_END
+    fi
+
+    local dir tmp
+    dir="$(dirname "$file")"
+    tmp="$(mktemp "${dir}/.awsconfd.XXXXXX")"
+    : > "$tmp"
+    local i=1
+    while [[ $i -le $n ]]; do
+        if [[ $i -lt $skip_from || $i -gt $skip_to ]]; then
+            printf '%s\n' "${LINES[$((i - 1))]}" >> "$tmp"
+        fi
+        if [[ $i -eq $insert_after ]]; then
+            cat "$unit_file" >> "$tmp"
+        fi
+        i=$((i + 1))
+    done
+    chmod 0600 "$tmp"
+    mv "$tmp" "$file"
+    return 0
+}
+
+# _section_remove_key <file> <header> <key>
+# Removes one top-level key, and any nested lines under it, from a section.
+_section_remove_key() {
+    local file="$1" header="$2" key="$3"
+    local empty_unit
+    empty_unit="$(mktemp "$(dirname "$file")/.awsconfd.XXXXXX")"
+    _section_key_present "$file" "$header" "$key" || { rm -f "$empty_unit"; return 0; }
+    _section_set_key "$file" "$header" "$key" "$empty_unit"
+    rm -f "$empty_unit"
+    return 0
+}
+
+# True when the section has the top-level key.
+_section_key_present() {
+    local file="$1" header="$2" key="$3" line
+    while IFS= read -r line; do
+        [[ $line != "${line#[[:space:]]}" ]] && continue
+        if [[ $line =~ ^([A-Za-z0-9_.-]+)[[:space:]]*= ]] && [[ "${BASH_REMATCH[1]}" == "$key" ]]; then
+            return 0
+        fi
+    done < <(_section_read "$file" "$header")
+    return 1
+}
+
+# _capture_owner <dir> <header>
+# Prints the fragment in <dir> that holds the section, if any.
+_capture_owner() {
+    local dir="$1" header="$2" f
+    for f in "$dir"/*.conf; do
+        [[ -f $f ]] || continue
+        if _section_exists "$f" "$header"; then
+            printf '%s\n' "$f"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# _capture_fragment_in_range <lo> <hi>
+# Prints the first existing fragment (in AWSCONFD_CONFIG_DIR) whose prefix
+# falls in the range.
+_capture_fragment_in_range() {
+    local lo_n=$((10#$1)) hi_n=$((10#$2)) f
+    while IFS= read -r f; do
+        [[ -z $f ]] && continue
+        local prefix
+        prefix="$(_prefix_of "$f" || true)"
+        [[ -z $prefix ]] && continue
+        if [[ ${#prefix} -eq ${#1} ]] && [[ $((10#$prefix)) -ge $lo_n && $((10#$prefix)) -le $hi_n ]]; then
+            printf '%s\n' "$f"
+            return 0
+        fi
+    done < <(_discover_fragments "$AWSCONFD_CONFIG_DIR")
+    return 1
+}
+
+# _capture_fragment_for_label <label> <default-name>
+# The fragment that holds a label's sections: the first one in the label's
+# range, else "<lo>-<suffix of default-name>", else <default-name>.
+_capture_fragment_for_label() {
+    local label="$1" default_name="$2" range lo hi existing
+    if range="$(_scheme_range_for_label "$label")"; then
+        read -r lo hi <<< "$range"
+        if existing="$(_capture_fragment_in_range "$lo" "$hi")"; then
+            basename "$existing"
+            return 0
+        fi
+        printf '%s-%s\n' "$lo" "${default_name#*-}"
+        return 0
+    fi
+    printf '%s\n' "$default_name"
+    return 0
+}
+
+# The fragment that receives sections with no other home. It is labelled
+# "captured" in scheme.conf; the label is added when scheme.conf exists and
+# the prefix is free.
+_capture_captured_fragment() {
+    local range lo hi existing prefix
+    if range="$(_scheme_range_for_label "$CAPTURED_LABEL")"; then
+        read -r lo hi <<< "$range"
+        if existing="$(_capture_fragment_in_range "$lo" "$hi")"; then
+            basename "$existing"
+            return 0
+        fi
+        printf '%s-%s.conf\n' "$lo" "$CAPTURED_LABEL"
+        return 0
+    fi
+    prefix="$CAPTURED_PREFIX_MODERN"
+    if [[ -f $SCHEME_FILE ]] && ! _current_tree_uses_modern_layout; then
+        prefix="$CAPTURED_PREFIX_LEGACY"
+    fi
+    if [[ -f $SCHEME_FILE ]] && _scheme_range_unused "$prefix" "$prefix"; then
+        _scheme_write_mapping "$prefix" "$CAPTURED_LABEL" >/dev/null 2>&1 || true
+    fi
+    printf '%s-%s.conf\n' "$prefix" "$CAPTURED_LABEL"
+    return 0
+}
+
+# _capture_fragment_name <profile-name>
+# A fragment filename built from a profile name: lower case, and anything
+# outside [a-z0-9._-] becomes "-".
+_capture_fragment_name() {
+    local name
+    name="$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9._-' '-')"
+    while [[ $name == -* || $name == .* ]]; do
+        name="${name#?}"
+    done
+    [[ -z $name ]] && name="profile"
+    printf '%s\n' "$name"
+    return 0
+}
+
+# _capture_target <header> <body-file>
+# Prints the fragment (a basename in AWSCONFD_CONFIG_DIR) that a new
+# section goes to, using the same rules as add-sso, add-profile and apply:
+#   [default]           the defaults fragment
+#   [sso-session x]     the sso-sessions fragment
+#   [profile x] with sso_session = s, in a 3-digit tree
+#                       the next free prefix in the range owned by s
+#   anything else       the captured fragment (950-captured.conf)
+# Runs with AWSCONFD_CONFIG_DIR and SCHEME_FILE pointing at the stage, so
+# a new scheme mapping is written to the staged scheme.conf.
+_capture_target() {
+    local header="$1" body_file="$2"
+    _classify_header "$header"
+    local section_type="$HDR_TYPE" section_name="$HDR_NAME"
+    case "$section_type" in
+        default)
+            _capture_fragment_for_label "defaults" "000-defaults.conf"
+            return 0
+            ;;
+        sso-session)
+            _capture_fragment_for_label "sso-sessions" "010-sso.conf"
+            return 0
+            ;;
+        profile)
+            local session="" line
+            while IFS= read -r line; do
+                if [[ $line == "${line#[[:space:]]}" ]] && [[ $line =~ ^sso_session[[:space:]]*=(.*)$ ]]; then
+                    session="$(_trim "${BASH_REMATCH[1]}")"
+                fi
+            done < "$body_file"
+            if [[ -n $session ]] && _current_tree_uses_modern_layout; then
+                local range lo hi next
+                if range="$(_ensure_profile_range_for_label "$session" 2>/dev/null)"; then
+                    _scheme_load || true
+                    read -r lo hi <<< "$range"
+                    if next="$(_scheme_next_free "$lo" "$hi")"; then
+                        printf '%s-%s.conf\n' "$next" "$(_capture_fragment_name "$section_name")"
+                        return 0
+                    fi
+                    _warn "capture: the range for sso_session '${session}' (${lo}-${hi}) is full; [${header}] goes to the ${CAPTURED_LABEL} fragment"
+                fi
+            fi
+            ;;
+    esac
+    _capture_captured_fragment
+    return 0
+}
+
+# _capture_run <new-build>
+# Captures the drift between last-build.conf and the live file into the
+# fragments. <new-build> is a fresh build of the current fragments.
+# Works on a staged copy of config.d and scheme.conf; validates the staged
+# copy; then copies back only the files that changed. Under --dry-run
+# nothing is copied back.
+# Sets CAPTURE_REPORT[] and CAPTURE_COUNT.
+# Returns 0 when captured (or nothing needed capturing), EXIT_DRIFT when a
+# removal or conflict blocks it, 3 when the result fails validation.
+_capture_run() {
+    local new_build="$1"
+    CAPTURE_REPORT=()
+    CAPTURE_COUNT=0
+
+    local work
+    work="$(mktemp -d "${TMPDIR:-/tmp}/.awsconfd-capture.XXXXXX")"
+    local stage="${work}/config.d"
+    mkdir -p "$stage" "${work}/plan.d"
+    _capture_plan "$(_build_snapshot_file)" "$AWSCONFD_CONFIG_FILE" "$new_build" "${work}/plan.d"
+
+    local op section header key body
+
+    # Blocked? Then nothing is written; report everything that blocks.
+    local blocked=0
+    while IFS="$CAPTURE_FS" read -r op section header key body; do
+        case "$op" in
+            remove-key)
+                if [[ $CAPTURE_ACCEPT_REMOVALS -eq 0 ]]; then
+                    CAPTURE_REPORT+=("  key removed:     [${header}] ${key}  (apply with: ${PROG} capture --accept-removals)")
+                    blocked=1
+                fi
+                ;;
+            remove-section)
+                if [[ $CAPTURE_ACCEPT_REMOVALS -eq 0 ]]; then
+                    CAPTURE_REPORT+=("  section removed: [${header}]  (apply with: ${PROG} capture --accept-removals)")
+                    blocked=1
+                fi
+                ;;
+            conflict)
+                CAPTURE_REPORT+=("  conflict:        [${header}] changed in both $(_display_path "$AWSCONFD_CONFIG_FILE") and the fragments  (resolve with: ${PROG} capture --prefer live|fragments)")
+                blocked=1
+                ;;
+        esac
+    done < "${work}/plan.d/plan"
+    if [[ $blocked -eq 1 ]]; then
+        rm -rf "$work"
+        return $EXIT_DRIFT
+    fi
+
+    # Stage config.d and scheme.conf.
+    local f
+    for f in "$AWSCONFD_CONFIG_DIR"/*.conf; do
+        [[ -f $f ]] && cp -p "$f" "$stage/"
+    done
+    local real_dir="$AWSCONFD_CONFIG_DIR" real_scheme="$SCHEME_FILE"
+    local staged_scheme="${work}/scheme.conf"
+    if [[ -f $real_scheme ]]; then
+        cp -p "$real_scheme" "$staged_scheme"
+    fi
+    AWSCONFD_CONFIG_DIR="$stage"
+    SCHEME_FILE="$staged_scheme"
+    _scheme_load || true
+
+    local owner target apply_failed=0
+    while IFS="$CAPTURE_FS" read -r op section header key body; do
+        owner=""
+        case "$op" in
+            set-key|remove-key)
+                if ! owner="$(_capture_owner "$stage" "$header")"; then
+                    _err "capture: no fragment holds [${header}]"
+                    apply_failed=1
+                    break
+                fi
+                ;;
+        esac
+        case "$op" in
+            set-key)
+                _section_set_key "$owner" "$header" "$key" "$body"
+                CAPTURE_REPORT+=("  captured key:    [${header}] ${key} -> $(basename "$owner")")
+                CAPTURE_COUNT=$((CAPTURE_COUNT + 1))
+                ;;
+            add-section|replace-section)
+                if owner="$(_capture_owner "$stage" "$header")"; then
+                    target="$owner"
+                else
+                    target="${stage}/$(_capture_target "$header" "$body")"
+                    # _capture_target ran in a subshell: reload any scheme
+                    # mapping it added to the staged scheme.conf.
+                    _scheme_load || true
+                fi
+                _section_upsert "$target" "$header" "$body"
+                chmod 0600 "$target"
+                if [[ $op == "add-section" ]]; then
+                    CAPTURE_REPORT+=("  captured section: [${header}] -> $(basename "$target")")
+                else
+                    CAPTURE_REPORT+=("  kept live:       [${header}] -> $(basename "$target")")
+                fi
+                CAPTURE_COUNT=$((CAPTURE_COUNT + 1))
+                ;;
+            remove-key)
+                _section_remove_key "$owner" "$header" "$key"
+                CAPTURE_REPORT+=("  removed key:     [${header}] ${key} from $(basename "$owner")")
+                CAPTURE_COUNT=$((CAPTURE_COUNT + 1))
+                ;;
+            remove-section|drop-section)
+                if owner="$(_capture_owner "$stage" "$header")"; then
+                    _section_delete "$owner" "$header"
+                    CAPTURE_REPORT+=("  removed section: [${header}] from $(basename "$owner")")
+                    CAPTURE_COUNT=$((CAPTURE_COUNT + 1))
+                fi
+                ;;
+            keep-fragments)
+                CAPTURE_REPORT+=("  kept fragments:  [${header}]; the live edit is discarded")
+                ;;
+            credential)
+                CAPTURE_REPORT+=("  not captured:    [${header}] ${key} is a credential; keep it in ~/.aws/credentials")
+                ;;
+            unplaceable)
+                CAPTURE_REPORT+=("  not captured:    ${key} is above the first section")
+                ;;
+        esac
+    done < "${work}/plan.d/plan"
+
+    local validation_errors=0
+    if [[ $apply_failed -eq 0 ]]; then
+        _run_validation blocking
+        validation_errors=$_V_ERRORS
+    fi
+    AWSCONFD_CONFIG_DIR="$real_dir"
+    SCHEME_FILE="$real_scheme"
+    _scheme_load || true
+
+    if [[ $apply_failed -eq 1 ]]; then
+        _err "capture: nothing was changed"
+        rm -rf "$work"
+        return 1
+    fi
+    # Report the scheme.conf lines that placing new sections added.
+    if [[ -f $staged_scheme ]]; then
+        local added_line
+        while IFS= read -r added_line; do
+            [[ -z $added_line ]] && continue
+            CAPTURE_REPORT+=("  scheme.conf:     added ${added_line}")
+        done < <(
+            if [[ -f $real_scheme ]]; then
+                grep -vxF -f "$real_scheme" "$staged_scheme" || true
+            fi
+        )
+    fi
+
+    if [[ $validation_errors -gt 0 ]]; then
+        _err "capture: the captured result fails validation; nothing was changed"
+        rm -rf "$work"
+        return 3
+    fi
+
+    if [[ $DRY_RUN -eq 0 ]]; then
+        for f in "$stage"/*.conf; do
+            [[ -f $f ]] || continue
+            local dest
+            dest="${AWSCONFD_CONFIG_DIR}/$(basename "$f")"
+            if [[ ! -f $dest ]] || ! cmp -s "$f" "$dest"; then
+                cp -p "$f" "$dest"
+                chmod 0600 "$dest"
+            fi
+        done
+        if [[ -f $staged_scheme ]] && { [[ ! -f $SCHEME_FILE ]] || ! cmp -s "$staged_scheme" "$SCHEME_FILE"; }; then
+            mkdir -p "$(dirname "$SCHEME_FILE")"
+            cp -p "$staged_scheme" "$SCHEME_FILE"
+            chmod 0600 "$SCHEME_FILE"
+            _scheme_load || true
+        fi
+    fi
+    rm -rf "$work"
+    return 0
+}
+
+# Prints CAPTURE_REPORT[] on stderr.
+_capture_print_report() {
+    local report_line
+    for report_line in ${CAPTURE_REPORT[@]+"${CAPTURE_REPORT[@]}"}; do
+        printf '%s\n' "$report_line" >&2
+    done
+    return 0
+}
+
+# Prints, on stderr, why capture stopped and how to go on.
+_capture_blocked_explain() {
+    _err "$(_display_path "$AWSCONFD_CONFIG_FILE") was changed outside ${PROG} since the last build, and some of it needs a decision:"
+    _capture_print_report
+    printf "  Nothing was captured. To discard the edits instead, run '%s build --force'. It backs up %s first.\n" \
+        "$PROG" "$(_display_path "$AWSCONFD_CONFIG_FILE")" >&2
+    return 0
+}
+
+# _capture_announce <backup> <hook-mode>
+# Says what build captured. At a shell prompt (hook mode) that is one line,
+# shown even under --quiet, because a fragment changed under the user.
+_capture_announce() {
+    local backup="$1" hook_mode="$2"
+    if [[ $hook_mode -eq 1 ]]; then
+        if [[ $CAPTURE_COUNT -gt 0 ]]; then
+            printf '%sINFO:%s %s captured %s edit(s) made outside %s into %s\n' \
+                "$BLUE" "$RESET" "$PROG" "$CAPTURE_COUNT" "$PROG" "$(_display_path "$AWSCONFD_CONFIG_DIR")" >&2
+        fi
+        local report_line
+        for report_line in ${CAPTURE_REPORT[@]+"${CAPTURE_REPORT[@]}"}; do
+            case "$report_line" in
+                *"not captured:"*) _warn "$(_trim "$report_line")" ;;
+            esac
+        done
+        return 0
+    fi
+    if [[ $CAPTURE_COUNT -gt 0 ]]; then
+        _info "captured edits made outside ${PROG} into $(_display_path "$AWSCONFD_CONFIG_DIR"):"
+        if [[ $QUIET -eq 0 ]]; then
+            _capture_print_report
+        fi
+    else
+        _warn "edits made outside ${PROG} had nothing to capture (comments, whitespace or credentials):"
+        _capture_print_report
+    fi
+    _info "the previous file is backed up at $(_display_path "$backup")"
+    return 0
+}
+
+# _capture_preview
+# Runs capture against a fresh build in a temp file, writing nothing.
+# Returns as _capture_run does, and leaves CAPTURE_REPORT[] set.
+_capture_preview() {
+    local new_build rc=0 saved_dry_run=$DRY_RUN
+    new_build="$(mktemp "${TMPDIR:-/tmp}/.awsconfd-preview.XXXXXX")"
+    _render_build "$new_build"
+    DRY_RUN=1
+    _capture_run "$new_build" || rc=$?
+    DRY_RUN=$saved_dry_run
+    rm -f "$new_build"
+    return $rc
+}
+
+# _render_build <out-file>
+# Writes the banner and every fragment, as build installs them.
+_render_build() {
+    local out="$1"
+    local -a frags=()
+    local f
+    while IFS= read -r f; do
+        [[ -z $f ]] && continue
+        frags+=("$f")
+    done < <(_discover_fragments "$AWSCONFD_CONFIG_DIR")
+
+    local digest=""
+    if [[ ${#frags[@]} -gt 0 ]]; then
+        digest="$(_fragments_digest "${frags[@]}")"
+    fi
+
+    _render_banner "$digest" > "$out"
+    for f in ${frags[@]+"${frags[@]}"}; do
+        local bn
+        bn="$(basename "$f")"
+        printf '\n' >> "$out"
+        if [[ $NO_PROVENANCE -eq 0 ]]; then
+            printf '# ------------------------------------------------------------------ %s\n' "$bn" >> "$out"
+        fi
+        cat "$f" >> "$out"
+        # Compensate for a missing trailing newline without touching the
+        # fragment itself (A5.1: the old `od` check was always-true dead code).
+        if [[ -s $f ]] && [[ -n "$(tail -c 1 "$f")" ]]; then
+            printf '\n' >> "$out"
+        fi
+    done
     return 0
 }
 
@@ -1087,18 +1864,6 @@ cmd_build() {
         return 3
     fi
 
-    local -a frags=()
-    local f
-    while IFS= read -r f; do
-        [[ -z $f ]] && continue
-        frags+=("$f")
-    done < <(_discover_fragments "$AWSCONFD_CONFIG_DIR")
-
-    local digest=""
-    if [[ ${#frags[@]} -gt 0 ]]; then
-        digest="$(_fragments_digest "${frags[@]}")"
-    fi
-
     local outdir
     outdir="$(dirname "$AWSCONFD_CONFIG_FILE")"
     mkdir -p "$outdir"
@@ -1106,64 +1871,120 @@ cmd_build() {
     tmp="$(mktemp "${outdir}/.awsconfd.XXXXXX")"
     trap 'rm -f "$tmp"' EXIT INT TERM
 
-    _render_banner "$digest" > "$tmp"
+    _render_build "$tmp"
 
-    for f in ${frags[@]+"${frags[@]}"}; do
-        local bn
-        bn="$(basename "$f")"
-        printf '\n' >> "$tmp"
-        if [[ $NO_PROVENANCE -eq 0 ]]; then
-            printf '# ------------------------------------------------------------------ %s\n' "$bn" >> "$tmp"
-        fi
-        cat "$f" >> "$tmp"
-        # Compensate for a missing trailing newline without touching the
-        # fragment itself (A5.1: the old `od` check was always-true dead code).
-        if [[ -s $f ]] && [[ -n "$(tail -c 1 "$f")" ]]; then
-            printf '\n' >> "$tmp"
-        fi
-    done
-
-    # Drift check (plan P1). Without --force a drifted file is backed up and
-    # left alone. --dry-run reports and writes nothing, not even the backup.
-    # A drifted file that already matches the new output loses nothing (the
-    # edit was copied into a fragment), so it isn't treated as drift.
+    # Drift check (plan P1). A drifted file that already matches the new
+    # output loses nothing (the edit was copied into a fragment), so it
+    # isn't treated as drift.
     local drift=0 drift_backup=""
     if _drift_detected && ! _same_except_digest "$tmp" "$AWSCONFD_CONFIG_FILE"; then
         drift=1
     fi
 
+    # What to do about it (plan P2), from the drift setting:
+    #   capture    copy the edits into fragments, then rebuild
+    #   refuse     back up the live file and stop
+    #   overwrite  back up the live file and rebuild, as --force
+    # --force always overwrites. After `awsconfd capture` the edits are
+    # already in the fragments, so the build rebuilds.
+    local drift_action="none" capture_rc=0
+    if [[ $drift -eq 1 ]]; then
+        if [[ $force -eq 1 ]]; then
+            drift_action="overwrite"
+        elif [[ $_BUILD_DRIFT_RESOLVED -eq 1 ]]; then
+            drift_action="captured"
+        else
+            case "$(_drift_mode)" in
+                overwrite) drift_action="overwrite" ;;
+                refuse) drift_action="refuse" ;;
+                *)
+                    _capture_run "$tmp" || capture_rc=$?
+                    case "$capture_rc" in
+                        0) drift_action="captured" ;;
+                        "$EXIT_DRIFT") drift_action="blocked" ;;
+                        *) drift_action="failed" ;;
+                    esac
+                    ;;
+            esac
+        fi
+    fi
+
     if [[ $DRY_RUN -eq 1 ]]; then
-        if [[ $drift -eq 1 ]]; then
-            _drift_explain
-            if [[ $force -eq 0 ]]; then
+        case "$drift_action" in
+            refuse)
+                _drift_explain
                 _err "dry-run: build would stop here (exit ${EXIT_DRIFT}); nothing was written"
                 rm -f "$tmp"
                 trap - EXIT INT TERM
                 return $EXIT_DRIFT
-            fi
-            _info "dry-run: --force would back up $(_display_path "$AWSCONFD_CONFIG_FILE") and rebuild it as below"
-        fi
+                ;;
+            blocked)
+                _capture_blocked_explain
+                _err "dry-run: build would stop here (exit ${EXIT_DRIFT}); nothing was written"
+                rm -f "$tmp"
+                trap - EXIT INT TERM
+                return $EXIT_DRIFT
+                ;;
+            failed)
+                rm -f "$tmp"
+                trap - EXIT INT TERM
+                return $capture_rc
+                ;;
+            captured)
+                _info "dry-run: build would copy these edits made outside ${PROG} into the fragments, then rebuild:"
+                _capture_print_report
+                _info "dry-run: nothing was written"
+                rm -f "$tmp"
+                trap - EXIT INT TERM
+                return 0
+                ;;
+            overwrite)
+                _drift_explain
+                _info "dry-run: build would back up $(_display_path "$AWSCONFD_CONFIG_FILE") and rebuild it as below"
+                ;;
+        esac
         cat "$tmp"
         rm -f "$tmp"
         trap - EXIT INT TERM
         return 0
     fi
 
-    if [[ $drift -eq 1 ]]; then
-        drift_backup="$(_drift_backup)"
-        if [[ $force -eq 0 ]]; then
+    case "$drift_action" in
+        refuse|blocked|failed)
+            drift_backup="$(_drift_backup)"
             rm -f "$tmp"
             trap - EXIT INT TERM
+            if [[ $drift_action == "failed" ]]; then
+                _err "build: not rebuilt; the current file is backed up at $(_display_path "$drift_backup")"
+                return $capture_rc
+            fi
             if [[ $hook_mode -eq 1 ]]; then
                 _drift_hook_notice
             else
-                _drift_explain
+                if [[ $drift_action == "refuse" ]]; then
+                    _drift_explain
+                else
+                    _capture_blocked_explain
+                fi
                 _err "build: not rebuilt; the current file is backed up at $(_display_path "$drift_backup")"
             fi
             return $EXIT_DRIFT
-        fi
-        _warn "build --force: backed up the drifted file to $(_display_path "$drift_backup") before rebuilding"
-    fi
+            ;;
+        overwrite)
+            drift_backup="$(_drift_backup)"
+            if [[ $force -eq 1 ]]; then
+                _warn "build --force: backed up the drifted file to $(_display_path "$drift_backup") before rebuilding"
+            else
+                _warn "drift = overwrite: edits made outside ${PROG} were discarded; the previous file is backed up at $(_display_path "$drift_backup")"
+            fi
+            ;;
+        captured)
+            drift_backup="$(_drift_backup)"
+            _capture_announce "$drift_backup" "$hook_mode"
+            # The fragments changed: build them again.
+            _render_build "$tmp"
+            ;;
+    esac
 
     # First build with this version (or for this --config-file): there is no
     # snapshot to compare with, so any edits already in a generated file
@@ -1221,6 +2042,85 @@ cmd_build() {
         _post_check_against_aws_cli || true
     fi
     return 0
+}
+
+# =============================================================================
+# CAPTURE (plan P2)
+# =============================================================================
+# `awsconfd capture` copies edits made outside awsconfd into the fragments,
+# then rebuilds. build does the same by default (drift = capture); this
+# command adds the two decisions build never takes by itself: applying
+# removals, and resolving conflicts.
+
+cmd_capture() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --accept-removals) CAPTURE_ACCEPT_REMOVALS=1; shift ;;
+            --prefer)
+                [[ $# -ge 2 ]] || { _err "capture: --prefer needs live or fragments"; return 2; }
+                case "$2" in
+                    live|fragments) CAPTURE_PREFER="$2" ;;
+                    *) _err "capture: --prefer must be live or fragments, not '$2'"; return 2 ;;
+                esac
+                shift 2
+                ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            *) _err "capture: unknown option $1"; return 2 ;;
+        esac
+    done
+
+    if [[ ! -d $AWSCONFD_CONFIG_DIR ]]; then
+        _err "config.d not found: $AWSCONFD_CONFIG_DIR"
+        _err "Run '${PROG} init' first"
+        return 1
+    fi
+
+    if ! _drift_detected; then
+        _info "nothing to capture: $(_display_path "$AWSCONFD_CONFIG_FILE") matches the last build"
+        return 0
+    fi
+
+    _run_validation blocking
+    if [[ $_V_ERRORS -gt 0 ]]; then
+        _err "capture: ${_V_ERRORS} validation error(s) in the fragments; nothing was changed"
+        return 3
+    fi
+
+    local new_build rc=0
+    new_build="$(mktemp "${TMPDIR:-/tmp}/.awsconfd-capture-build.XXXXXX")"
+    _render_build "$new_build"
+    if _same_except_digest "$new_build" "$AWSCONFD_CONFIG_FILE"; then
+        rm -f "$new_build"
+        _info "nothing to capture: the fragments already hold every edit"
+        if [[ $DRY_RUN -eq 1 ]]; then
+            return 0
+        fi
+        cmd_build
+        return $?
+    fi
+    _capture_run "$new_build" || rc=$?
+    rm -f "$new_build"
+
+    if [[ $rc -eq $EXIT_DRIFT ]]; then
+        _capture_blocked_explain
+        return $EXIT_DRIFT
+    fi
+    if [[ $rc -ne 0 ]]; then
+        return $rc
+    fi
+
+    if [[ $DRY_RUN -eq 1 ]]; then
+        _info "dry-run: capture would make these changes, then rebuild:"
+        _capture_print_report
+        _info "dry-run: nothing was written"
+        return 0
+    fi
+
+    _BUILD_DRIFT_RESOLVED=1
+    rc=0
+    cmd_build || rc=$?
+    _BUILD_DRIFT_RESOLVED=0
+    return $rc
 }
 
 _post_check_against_aws_cli() {
@@ -1595,6 +2495,8 @@ _scheme_parse_range() {
 _scheme_load() {
     SCHEME_LO=(); SCHEME_HI=(); SCHEME_LABEL=()
     SCHEME_STRICT_DECLARED=0
+    SCHEME_DRIFT_MODE="capture"
+    SCHEME_DRIFT_DECLARED=""
     [[ -f $SCHEME_FILE ]] || return 1
     local section="" line
     while IFS= read -r line || [[ -n $line ]]; do
@@ -1616,6 +2518,13 @@ _scheme_load() {
                         case "$val" in
                             true) SCHEME_STRICT_DECLARED=1 ;;
                             *) SCHEME_STRICT_DECLARED=0 ;;
+                        esac
+                        ;;
+                    drift)
+                        SCHEME_DRIFT_DECLARED="$val"
+                        case "$val" in
+                            capture|refuse|overwrite) SCHEME_DRIFT_MODE="$val" ;;
+                            *) SCHEME_DRIFT_MODE="capture" ;;
                         esac
                         ;;
                     version) ;; # accepted, not used
@@ -1921,7 +2830,7 @@ _current_tree_uses_modern_layout() {
 
 _managed_label_is_reserved() {
     case "$1" in
-        defaults|sso-sessions|imported) return 0 ;;
+        defaults|sso-sessions|captured|imported) return 0 ;;
         *) return 1 ;;
     esac
 }
@@ -1931,13 +2840,13 @@ _scheme_write_entries() {
     shift
     local -a entries=("$@")
     mkdir -p "$(dirname "$SCHEME_FILE")"
-    cat > "$SCHEME_FILE" << EOF
-[awsconfd]
-version = 1
-strict  = ${strict_value}
-
-[scheme]
-EOF
+    {
+        printf '[awsconfd]\nversion = 1\nstrict  = %s\n' "$strict_value"
+        if [[ -n $SCHEME_DRIFT_DECLARED ]]; then
+            printf 'drift   = %s\n' "$SCHEME_DRIFT_DECLARED"
+        fi
+        printf '\n[scheme]\n'
+    } > "$SCHEME_FILE"
     local entry
     for entry in ${entries[@]+"${entries[@]}"}; do
         printf '%s\n' "$entry" >> "$SCHEME_FILE"
@@ -1951,6 +2860,7 @@ _migrate_target_for_reserved_fragment() {
     case "$(basename "$1")" in
         00-defaults.conf) printf '000-defaults.conf\n' ;;
         10-sso.conf) printf '010-sso.conf\n' ;;
+        95-captured.conf) printf '950-captured.conf\n' ;;
         99-imported.conf) printf '990-imported.conf\n' ;;
         *) return 1 ;;
     esac
@@ -1965,20 +2875,28 @@ _write_scheme_template() {
 #
 # Documents what each numeric filename prefix means. Every label and every
 # range below is an example - there are no built-in reserved ranges except
-# that `awsconfd init` seeds 000, 010, and 990-999 as a convention, not a
+# that `awsconfd init` seeds 000, 010, 950 and 990-999 as a convention, not a
 # requirement.
 #
 # Range forms:
 #   NN      exactly that prefix
 #   Nx      the decade N0-N9
 #   NN-MM   inclusive range, NN <= MM
+#
+# drift: what build does when ~/.aws/config was edited outside awsconfd
+#   capture    copy the edits into fragments, then rebuild (default)
+#   refuse     stop and report them
+#   overwrite  back them up and rebuild without them
+# 950-captured.conf receives captured sections that have no other home.
 [awsconfd]
 version = 1
 strict  = false
+drift   = capture
 
 [scheme]
 000 = defaults
 010 = sso-sessions
+950 = captured
 990-999 = imported
 EOF
     chmod 0600 "$out"
@@ -2173,10 +3091,27 @@ cmd_status() {
     done
     printf 'drift backups:     %s\n' "$drift_backup_count"
 
+    printf 'drift mode:        %s\n' "$(_drift_mode)"
+
     if [[ $show_drift_report -eq 1 ]]; then
         printf '\nedits made outside %s since the last build:\n' "$PROG"
         _drift_report "$(_build_snapshot_file)" "$AWSCONFD_CONFIG_FILE"
-        _drift_resolution_hint
+        if [[ "$(_drift_mode)" == "capture" ]]; then
+            local capture_rc=0
+            _capture_preview 2>/dev/null || capture_rc=$?
+            if [[ $capture_rc -eq 0 ]]; then
+                printf '  The next build captures these into fragments:\n'
+                _capture_print_report 2>&1
+            elif [[ $capture_rc -eq $EXIT_DRIFT ]]; then
+                printf '  The next build stops until these are decided:\n'
+                _capture_print_report 2>&1
+                printf "  To discard the edits instead, run '%s build --force'.\n" "$PROG"
+            else
+                printf "  The captured result would fail validation; run '%s capture --dry-run' for details.\n" "$PROG"
+            fi
+        else
+            _drift_resolution_hint
+        fi
     fi
 
     printf '\n'
@@ -3549,11 +4484,12 @@ EOF
     path_content="$(cat << EOF
 ${WATCH_UNIT_SENTINEL}
 [Unit]
-Description=Watch ${AWSCONFD_CONFIG_DIR} for changes
+Description=Watch ${AWSCONFD_CONFIG_DIR} and ${AWSCONFD_CONFIG_FILE} for changes
 Documentation=https://github.com/GingerGraham/awsconfd
 
 [Path]
 PathChanged=${AWSCONFD_CONFIG_DIR}
+PathChanged=${AWSCONFD_CONFIG_FILE}
 Unit=awsconfd-build.service
 
 [Install]
@@ -3635,7 +4571,10 @@ _watch_install_launchd() {
         <string>--quiet</string>
     </array>
     <key>WatchPaths</key>
-    <array><string>${AWSCONFD_CONFIG_DIR}</string></array>
+    <array>
+        <string>${AWSCONFD_CONFIG_DIR}</string>
+        <string>${AWSCONFD_CONFIG_FILE}</string>
+    </array>
     <key>RunAtLoad</key><true/>
 ${interval_xml}</dict>
 </plist>
@@ -3725,6 +4664,9 @@ _watch_status_report() {
             if [[ -n $watched && $watched != "$AWSCONFD_CONFIG_DIR" ]]; then
                 _warn "  ${bn}: unit watches ${watched}, current config.d is ${AWSCONFD_CONFIG_DIR}"
             fi
+            if [[ -n $watched ]] && ! grep -qxF "PathChanged=${AWSCONFD_CONFIG_FILE}" "$u"; then
+                _warn "  ${bn}: unit doesn't watch ${AWSCONFD_CONFIG_FILE}; run '${PROG} watch --install' to update it"
+            fi
         done
     elif [[ $init_sys == "launchd" ]]; then
         local plist; plist="$(_launchd_plist_path)"
@@ -3770,10 +4712,10 @@ cmd_migrate() {
     local -a old_hi=("${SCHEME_HI[@]+${SCHEME_HI[@]}}")
     local -a old_label=("${SCHEME_LABEL[@]+${SCHEME_LABEL[@]}}")
 
-    local -a new_entries=("000 = defaults" "010 = sso-sessions" "990-999 = imported")
-    SCHEME_LO=("000" "010" "990")
-    SCHEME_HI=("000" "010" "999")
-    SCHEME_LABEL=("defaults" "sso-sessions" "imported")
+    local -a new_entries=("000 = defaults" "010 = sso-sessions" "950 = captured" "990-999 = imported")
+    SCHEME_LO=("000" "010" "950" "990")
+    SCHEME_HI=("000" "010" "950" "999")
+    SCHEME_LABEL=("defaults" "sso-sessions" "captured" "imported")
 
     local i=0
     while [[ $i -lt ${#old_label[@]} ]]; do
@@ -4001,10 +4943,15 @@ COMMANDS
                           explicit 2-digit layout entries in place
     migrate               Convert managed legacy 2-digit layout to 3-digit
                           use --dry-run to preview, --yes to skip confirm
-    build [--force]       Assemble ~/.aws/config from the fragments. Stops
-                          (exit 5) if ~/.aws/config was edited outside
-                          ${PROG} since the last build; --force backs it
-                          up and rebuilds
+    build [--force]       Assemble ~/.aws/config from the fragments. Edits
+                          made to ~/.aws/config outside ${PROG} are first
+                          captured into fragments (drift = capture in
+                          scheme.conf); removals and conflicts stop it
+                          (exit 5). --force backs the file up and rebuilds
+    capture               Copy edits made outside ${PROG} into fragments,
+                          then build. --accept-removals applies removed
+                          keys and sections; --prefer live|fragments
+                          resolves conflicts
     status                Show fragments, staleness, drift and watcher state
     doctor [--fix]        Validate the fragments; optionally repair
     list SUBJECT           List profiles | sso-sessions | fragments
@@ -4024,9 +4971,9 @@ GLOBAL OPTIONS
     -q, --quiet           Suppress informational output
     -v, --verbose         Show extra diagnostic detail
     -y, --yes             Assume yes to confirmations
-        --dry-run         Show what would change and write nothing (build, apply,
-                          migrate, enable, disable). Other commands that write
-                          refuse it.
+        --dry-run         Show what would change and write nothing (build, capture,
+                          apply, migrate, enable, disable). Other commands that
+                          write refuse it.
         --strict          Enforce the numbering scheme in scheme.conf
         --config-dir DIR  Override ~/.aws/config.d
         --config-file F   Override ~/.aws/config
@@ -4041,6 +4988,7 @@ FILES
                                       Copy of the last build, used to
                                       detect edits made outside ${PROG}.
     ~/.aws/config.awsconfd-drift.N    Backups of edits made outside ${PROG}.
+    ~/.aws/config.d/950-captured.conf Captured sections with no other home.
 
 EXIT STATUS
     0  success
@@ -4048,7 +4996,8 @@ EXIT STATUS
     2  usage error
     3  validation failure
     4  status --check: the config is stale
-    5  drift: ~/.aws/config was edited outside ${PROG} since the last build
+    5  drift: ~/.aws/config was edited outside ${PROG} since the last build,
+       and it was not captured
 
 EXAMPLES
     # First run
@@ -4172,6 +5121,7 @@ main() {
 
     case "$cmd" in
         build)        cmd_build ${cmdargs[@]+"${cmdargs[@]}"} ;;
+        capture)      cmd_capture ${cmdargs[@]+"${cmdargs[@]}"} ;;
         init)         cmd_init ${cmdargs[@]+"${cmdargs[@]}"} ;;
         status)       cmd_status ${cmdargs[@]+"${cmdargs[@]}"} ;;
         list)         cmd_list ${cmdargs[@]+"${cmdargs[@]}"} ;;
