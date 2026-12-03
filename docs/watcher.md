@@ -10,7 +10,7 @@ Four layers, each closing a gap the one before it can't:
 
 | Layer | What | Closes |
 |---|---|---|
-| 1 | systemd path unit / launchd `WatchPaths` | fires close to instantly on a fragment change |
+| 1 | systemd path unit / launchd `WatchPaths` | fires close to instantly on a fragment change, or on an edit to `~/.aws/config` made outside awsconfd (which the build then captures; see [`drift.md`](drift.md)) |
 | 2 | `WantedBy=default.target` / launchd `RunAtLoad` | a build at every login - repairs anything Layer 1 missed while you were logged out (machine was off, `git pull` happened remotely, the unit was masked) |
 | 3 | the shell hook (`eval "$(awsconfd hook bash)"`) | the one gap neither systemd nor launchd can see: an in-place edit that doesn't touch a directory's mtime. Zero-fork in the common case - it only ever calls `awsconfd` when something is actually stale |
 | 4 | `--with-timer`, opt-in | headless hosts nobody ever logs into, where Layers 2 and 3 never fire at all |
@@ -43,6 +43,13 @@ script), because `systemd --user` provides a minimal `PATH` that doesn't
 necessarily include wherever you installed to. `ExecStartPre=<sleep> 0.5`
 debounces a burst of several inotify events from one editor save.
 
+The path unit has two `PathChanged=` lines: `config.d`, and the generated
+`~/.aws/config` itself. The second one lets a native edit (`aws login`,
+`aws configure sso`) be captured straight away. The build's own write
+fires the unit once more; that build finds nothing to do and writes
+nothing, so it can't loop. Units installed before this version watch only
+`config.d`; `watch --status` says so, and `watch --install` updates them.
+
 `--with-timer` additionally writes `awsconfd-build.timer`
 (`OnCalendar=hourly` by default, `--interval` overrides it) - Layer 4.
 
@@ -52,7 +59,7 @@ disk; if identical, nothing is written and `daemon-reload` isn't called.
 ### launchd
 
 Writes `~/Library/LaunchAgents/com.GingerGraham.awsconfd.plist`.
-`RunAtLoad` is Layer 2. **Known, documented limitation**: `WatchPaths` on a
+`WatchPaths` lists `config.d` and `~/.aws/config`. `RunAtLoad` is Layer 2. **Known, documented limitation**: `WatchPaths` on a
 directory fires reliably on create/delete/rename (directory-mtime changes)
 but an in-place append may not touch the directory's mtime and may
 therefore not fire. Editors that save via write-temp-then-rename (vim, VS
@@ -86,8 +93,9 @@ whatever was already there) or `precmd_functions` (zsh) that does the
 staleness check - bash builtins only, no fork - and calls
 `awsconfd build --quiet --hook` only when something's actually stale, or
 when `~/.aws/config` changed after the last build. In that second case
-the build reports drift with a one-line warning, once per edit, instead of
-overwriting it (see [`drift.md`](drift.md)). In the
+the build captures the edit into fragments and says so in one line, or,
+if capture needs a decision, warns once per edit instead of overwriting it
+(see [`drift.md`](drift.md)). In the
 common case (nothing stale) this costs nothing measurable. It's the only
 layer that closes the macOS in-place-append gap, and the only one that
 works with no init system at all - which is why it's opt-in rather than

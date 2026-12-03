@@ -146,7 +146,8 @@ awsconfd --help
 | `add-profile [NAME]`                    | Add or update a `[profile ...]` block                              |
 | `apply --spec FILE \| - [--force-modern-layout]` | Generate fragments from a spec file (or stdin), then build |
 | `migrate [--dry-run\|--check] [--yes]` | Convert managed legacy 2-digit layout to the modern 3-digit model |
-| `build [--force]`                       | Assemble `~/.aws/config` from fragments; stops on drift (exit 5)   |
+| `build [--force]`                       | Assemble `~/.aws/config` from fragments, capturing edits made outside awsconfd first |
+| `capture [--accept-removals] [--prefer live\|fragments]` | Copy edits made outside awsconfd into fragments, then build |
 | `status`                                | Show fragments, staleness, drift, and watcher state                |
 | `doctor [--fix]`                        | Validate fragments; optionally repair auto-fixable issues          |
 | `list SUBJECT`                          | List `profiles`, `sso-sessions`, or `fragments`                    |
@@ -221,8 +222,8 @@ the source of each profile is explicit.
 Fragment filenames now follow a modern three-digit managed convention,
 while legacy two-digit trees remain readable during migration.
 `~/.config/awsconfd/scheme.conf` is the source of truth for what each prefix
-means (`awsconfd init` seeds `000 = defaults`, `010 = sso-sessions`, and
-`990-999 = imported`):
+means (`awsconfd init` seeds `000 = defaults`, `010 = sso-sessions`,
+`950 = captured` and `990-999 = imported`):
 
 ```ini
 [scheme]
@@ -231,6 +232,7 @@ means (`awsconfd init` seeds `000 = defaults`, `010 = sso-sessions`, and
 200-209 = personal
 210-219 = customer-a
 220-229 = customer-b
+950     = captured
 990-999 = imported
 ```
 
@@ -333,15 +335,21 @@ unless the shorthand is ambiguous with another fragment prefix, in which case
 
 `aws configure set`, `aws configure sso`, `aws login` and Granted write to
 `~/.aws/config` directly. awsconfd keeps a copy of each build and compares
-before it rebuilds. If the live file was changed since, that's **drift**:
-the build backs the file up as `~/.aws/config.awsconfd-drift.N`, lists the
-sections and keys that changed, and stops with exit code 5 instead of
-overwriting them.
+before it rebuilds. If the live file was changed since, that's **drift**.
 
-To keep the changes, copy them into a fragment and rebuild. To discard
-them, run `awsconfd build --force` (it backs up first). `status`, `doctor`
-and the shell hook report drift too. Full details:
-[`docs/drift.md`](docs/drift.md).
+By default the build **captures** it: new and changed keys go into the
+fragment that holds their section, new sessions and SSO profiles go where
+`add-sso` and `add-profile` would put them, and anything else goes to
+`950-captured.conf`. Then it rebuilds, after backing the live file up as
+`~/.aws/config.awsconfd-drift.N`. So you can use the native commands and
+let awsconfd keep the fragments in step.
+
+Removed keys or sections, and sections changed in both places, are never
+applied by themselves: the build stops with exit code 5 and says which
+`awsconfd capture` option applies them. Credential keys are never captured.
+To discard the edits instead, run `awsconfd build --force`. Set
+`drift = refuse` in `scheme.conf` to have every edit reported rather than
+captured. Full details: [`docs/drift.md`](docs/drift.md).
 
 ## What it does **not** do
 
@@ -386,8 +394,10 @@ expected when the same profile exists in both config.d and
 entries and does not dedupe.
 
 **A build stops with exit code 5:** `~/.aws/config` was changed outside
-awsconfd since the last build. The message lists what changed and where the
-backup is. See [`docs/drift.md`](docs/drift.md).
+awsconfd since the last build, and capture needs a decision (a removal or a
+conflict), or `drift = refuse` is set. The message lists what changed, the
+`awsconfd capture` option that applies it, and where the backup is. See
+[`docs/drift.md`](docs/drift.md).
 
 **A build refuses with a validation error:** the message names the
 offending file, line, and rule (`docs/validation.md` has the fix for each).

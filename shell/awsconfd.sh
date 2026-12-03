@@ -74,6 +74,7 @@ _awsconfd_complete() {
     if [ "${index}" -eq 1 ]; then
         printf '%s\t%s\n' \
             build "rebuild ~/.aws/config from config.d" \
+            capture "copy edits made outside awsconfd into fragments" \
             init "set up config.d" \
             status "show what's built and what's stale" \
             list "list fragments" \
@@ -119,6 +120,19 @@ _awsconfd_complete() {
             ;;
         doctor)
             printf '%s\n' --fix
+            ;;
+        capture)
+            local prev="" i=1 w
+            for w in "$@"; do
+                [ "${i}" -eq "${index}" ] && break
+                prev="${w}"
+                i=$((i + 1))
+            done
+            if [ "${prev}" = "--prefer" ]; then
+                printf '%s\n' live fragments
+            else
+                printf '%s\n' --accept-removals --prefer --dry-run
+            fi
             ;;
     esac
     return 0
