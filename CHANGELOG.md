@@ -6,6 +6,8 @@ All notable changes to awsconfd are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-03
+
 ### Added
 
 - Drift capture. When `~/.aws/config` was changed outside awsconfd
