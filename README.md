@@ -147,7 +147,7 @@ awsconfd --help
 | `apply --spec FILE \| - [--force-modern-layout]` | Generate fragments from a spec file (or stdin), then build |
 | `migrate [--dry-run\|--check] [--yes]` | Convert managed legacy 2-digit layout to the modern 3-digit model |
 | `build [--force]`                       | Assemble `~/.aws/config` from fragments, capturing edits made outside awsconfd first |
-| `capture [--accept-removals] [--prefer live\|fragments]` | Copy edits made outside awsconfd into fragments, then build |
+| `capture [--accept-removals] [--prefer live\|fragments] [--dry-run]` | Copy edits made outside awsconfd into fragments, then build |
 | `status`                                | Show fragments, staleness, drift, and watcher state                |
 | `doctor [--fix]`                        | Validate fragments; optionally repair auto-fixable issues          |
 | `list SUBJECT`                          | List `profiles`, `sso-sessions`, or `fragments`                    |
