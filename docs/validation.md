@@ -81,15 +81,11 @@ read-only in the shared credentials file. Any mismatch prints a loud warning
 (our parser and AWS's disagree - almost certainly a bug in this tool, please
 report it) but never blocks. If `aws` is absent, nothing is printed.
 
-## A known, documented simplification
+## How `add-sso` and `add-profile` update a section
 
-`add-sso`/`add-profile` merge new values with an existing section's
-hand-added extra keys (§B1.3's "keys not in the canonical list survive an
-update") for **top-level keys only**. If you've hand-added an indented
-nested block (an `s3 =` sub-block) to a profile and then run `add-profile`
-against that same profile to change something else, the nested block is not
-preserved in the merge - only literal `key = value` top-level pairs are
-carried forward. A plain `build` always passes nested blocks through
-untouched; this limitation only applies to the add-sso/add-profile wizards'
-merge step. If this bites you in practice, open an issue - it's a
-solvable gap, just not done here.
+`add-sso` and `add-profile` write one key at a time, the way
+`aws configure set` does (and, when AWS CLI 2.34.22 or later is on `PATH`,
+with `aws configure set` itself). On an existing section, a key that is
+already there is replaced where it stands, and a new key goes after the
+section's last key. Comments, hand-added keys and nested blocks (an `s3 =`
+sub-block) are left as they are. See "Which writer is used" in the README.

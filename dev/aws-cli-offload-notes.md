@@ -155,6 +155,24 @@ requirement that both writers produce identical fragments.
    headers at column 0, so this only matters for hand-edited fragments.
    An indented key is matched and loses its indent (case 37).
 
+### How P3 settled these (Dec 2026)
+
+- Finding 3: the built-in writer is a port of the CLI's ConfigFileWriter
+  (the same code as `tests/fake-aws`), not a normalisation pass. awsconfd
+  appends a missing section header itself, with a blank line before it,
+  and then sets keys one at a time, so both writers start from the same
+  file and produce the same bytes.
+- Findings 1 and 7, and names the CLI quotes or maps to `[default]`: the
+  built-in writer is used for these (`_aws_set_fits`). An indented or
+  oddly spaced header is rewritten as `[header]` before either writer runs.
+- Finding 5: a key spelled with other capitals is renamed before either
+  writer runs (`_set_key_prepare`).
+- Finding 6: any non-zero exit from the CLI stops the command and nothing
+  is installed; there is no silent fallback.
+- Capture: plain `key = value` changes go through `_set_key`; nested units
+  and whole new sections are still copied verbatim, since `configure set`
+  can't drop a removed sub-key.
+
 ## `list-profiles`
 
 - Lists `[default]` and `[profile NAME]` sections in file order, then

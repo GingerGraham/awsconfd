@@ -131,6 +131,38 @@ For external credential providers that implement the AWS CLI
 `credential_process` contract, see
 [`examples/credential-process.spec.ini`](examples/credential-process.spec.ini).
 
+Any setting the wizards don't ask about can be added with `--set`, which is
+repeatable and works on both `add-sso` and `add-profile`. A dotted key
+writes a nested setting:
+
+```bash
+awsconfd add-profile personal-admin --file 200-personal-admin.conf --yes \
+  --sso-session personal --sso-account-id 111122223333 \
+  --sso-role-name AdministratorAccess --region eu-west-2 \
+  --set endpoint_url=https://localhost:4566 \
+  --set s3.max_concurrent_requests=20
+```
+
+Credential keys (`aws_access_key_id`, `aws_secret_access_key`,
+`aws_session_token`, `aws_security_token`) are refused. awsconfd never
+writes credentials.
+
+### Which writer is used
+
+When AWS CLI 2.34.22 or later is on `PATH`, `add-sso`, `add-profile` and
+drift capture write each key with `aws configure set`, pointed at the
+fragment. Without it, or with an older version, awsconfd uses its built-in
+writer, a copy of the AWS CLI's own, so the fragment comes out the same
+either way. `--verbose` says which one ran. Set `AWSCONFD_WRITER=builtin`
+or `AWSCONFD_WRITER=aws` to force one.
+
+The AWS CLI is never given your real credentials file, `AWS_PROFILE` or
+`AWS_DEFAULT_PROFILE`. If it fails, awsconfd stops and changes nothing.
+On an existing section, both writers replace a key where it stands and add
+new keys after the last one, so comments and nested blocks are kept.
+Profiles named `default`, names with spaces, and short names that the AWS
+CLI treats specially (such as `p` or `in`) always use the built-in writer.
+
 ## Command quick reference
 
 For full usage and flags at any time:
@@ -404,12 +436,6 @@ offending file, line, and rule (`docs/validation.md` has the fix for each).
 The existing output file is never touched by a failed build.
 
 ## Known limitations
-
-`add-sso`/`add-profile`'s update-in-place merge preserves hand-added
-**top-level** keys but not hand-added nested/indented sub-blocks (an
-`s3 =` block under a profile). A plain `build` always passes nested blocks
-through untouched regardless; this only affects the wizards' merge step.
-See [`docs/validation.md`](docs/validation.md) for detail.
 
 `self-update` isn't implemented yet (needs release infrastructure this
 repo doesn't have set up). Re-run `install.sh`, or `git pull` +

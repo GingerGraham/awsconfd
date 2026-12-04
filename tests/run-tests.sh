@@ -31,7 +31,10 @@ setup_case() {
     export HOME="$_case_home"
     export AWSCONFD_CONFIG_FILE="${_case_home}/.aws/config"
     export XDG_CONFIG_HOME="${_case_home}/.config"
-    unset AWSCONFD_CONFIG_DIR AWS_CONFIG_FILE
+    unset AWSCONFD_CONFIG_DIR AWS_CONFIG_FILE AWS_PROFILE AWS_DEFAULT_PROFILE
+    # CI runners often have a real AWS CLI on PATH. Tests use the built-in
+    # writer unless they put tests/fake-aws on PATH and ask for another.
+    export AWSCONFD_WRITER=builtin
     # Tests intentionally leave AWSCONFD_CONFIG_DIR unset so the binary
     # derives it itself (exercising A6.2's re-derivation). CONFIG_D below
     # is the test script's OWN local knowledge of where that will land,
@@ -2201,6 +2204,260 @@ assert_contains "migrate keeps the drift setting" "$scheme_text" "drift   = refu
 assert_contains "migrate maps the captured label to 950" "$scheme_text" "950 = captured"
 assert_true "migrate renames 95-captured.conf to 950-captured.conf" \
     "$([[ -f "$CONFIG_D/950-captured.conf" ]] && echo 0 || echo 1)"
+
+# =============================================================================
+section "Key writer: aws configure set with a built-in fallback (plan P3)"
+# =============================================================================
+
+# p3_wizard_run - the same wizard session, run once per writer. Ends with
+# an update to a hand-edited profile, so in-place edits, comments, nested
+# blocks and a key spelled with capitals are covered.
+p3_wizard_run() {
+    "$BIN" init -y >/dev/null 2>&1
+    "$BIN" add-sso corp --start-url https://d-1.awsapps.com/start --sso-region eu-west-2 --yes --non-interactive >/dev/null 2>&1 || echo "add-sso failed"
+    "$BIN" add-sso corp --start-url https://d-1.awsapps.com/start --sso-region us-east-1 --yes --non-interactive >/dev/null 2>&1 || echo "add-sso update failed"
+    "$BIN" add-profile dev --type sso --sso-session corp --sso-account-id 111122223333 --sso-role-name Admin \
+        --region eu-west-2 --output json --set endpoint_url=https://example.test --set s3.max_concurrent_requests=10 \
+        --yes --non-interactive >/dev/null 2>&1 || echo "add-profile dev failed"
+    "$BIN" add-profile ops --type assume-role --role-arn arn:aws:iam::444455556666:role/Ops --source-profile dev \
+        --region us-east-1 --output json --file 300-ops.conf --yes --non-interactive >/dev/null 2>&1 || echo "add-profile ops failed"
+    "$BIN" add-profile tool --type process --credential-process "/usr/bin/tool --json" --region eu-west-1 \
+        --output text --file 310-tool.conf --yes --non-interactive >/dev/null 2>&1 || echo "add-profile tool failed"
+    "$BIN" add-profile p --type static --region eu-west-2 --output json --file 320-p.conf \
+        --yes --non-interactive >/dev/null 2>&1 || echo "add-profile p failed"
+    local dev_file="" f
+    for f in "$CONFIG_D"/*-dev.conf; do
+        dev_file="$f"
+    done
+    [[ -n $dev_file ]] || { echo "no dev fragment"; return 0; }
+    {
+        cat << 'FRAG'
+# hand-written note
+[profile dev]
+sso_session = corp
+sso_account_id = 111122223333
+sso_role_name = Admin
+# the region comment stays
+Region = eu-west-2
+output = json
+s3 =
+    max_concurrent_requests = 10
+endpoint_url = https://example.test
+FRAG
+    } > "$dev_file"
+    "$BIN" add-profile dev --type sso --sso-session corp --sso-account-id 111122223333 --sso-role-name Admin \
+        --file "$(basename "$dev_file")" --region us-west-2 --output json --set s3.max_concurrent_requests=50 --set s3.multipart_threshold=64MB \
+        --set credential_cache=true --yes --non-interactive >/dev/null 2>&1 || echo "add-profile dev update failed"
+}
+
+setup_case "p3_wizard_builtin"
+builtin_errors="$(p3_wizard_run)"
+assert_eq "built-in writer: every wizard step succeeds" "" "$builtin_errors"
+builtin_fragments="$(fragment_bytes)"
+builtin_scheme="$(cat "${XDG_CONFIG_HOME}/awsconfd/scheme.conf")"
+dev_text="$(cat "$CONFIG_D"/*-dev.conf)"
+assert_contains "update keeps a comment line inside the section" "$dev_text" "# the region comment stays"
+assert_contains "update keeps a comment line above the section" "$dev_text" "# hand-written note"
+assert_contains "update renames a key spelled with capitals instead of adding a duplicate" "$dev_text" "region = us-west-2"
+assert_eq "update leaves no Region line behind" "0" "$(grep -c '^Region' "$CONFIG_D"/*-dev.conf)"
+assert_contains "update changes a nested key in its block" "$dev_text" "s3 =
+    max_concurrent_requests = 50
+    multipart_threshold = 64MB"
+assert_contains "--set adds a new key to an existing section" "$dev_text" "credential_cache = true"
+assert_contains "a profile named like a substring of 'plugins' keeps its profile header" \
+    "$(cat "$CONFIG_D/320-p.conf")" "[profile p]"
+"$BIN" build >/dev/null 2>&1
+assert_exit "built-in writer: the result builds" "0" "$?"
+
+setup_case "p3_wizard_aws"
+fake_bin="${_case_dir}/bin"
+make_fake_aws_bin "$fake_bin"
+export PATH="${fake_bin}:${PATH}" AWSCONFD_WRITER=auto FAKE_AWS_LOG="${_case_dir}/aws.log"
+aws_errors="$(p3_wizard_run)"
+aws_fragments="$(fragment_bytes)"
+aws_scheme="$(cat "${XDG_CONFIG_HOME}/awsconfd/scheme.conf")"
+export PATH="${PATH#"${fake_bin}:"}"
+unset FAKE_AWS_LOG
+assert_eq "aws configure set: every wizard step succeeds" "" "$aws_errors"
+if [[ "$builtin_fragments" == "$aws_fragments" ]]; then
+    pass "both writers produce byte-identical fragments"
+else
+    printf '%s\n' "$builtin_fragments" > "${_case_dir}/builtin.txt"
+    printf '%s\n' "$aws_fragments" > "${_case_dir}/aws.txt"
+    fail "both writers produce byte-identical fragments" "$(diff "${_case_dir}/builtin.txt" "${_case_dir}/aws.txt" | head -20)"
+fi
+assert_eq "both writers leave the same scheme.conf" "$builtin_scheme" "$aws_scheme"
+aws_log="$(cat "${_case_dir}/aws.log" 2>/dev/null)"
+assert_contains "the AWS CLI wrote the sso-session keys" "$aws_log" "aws configure set sso_region us-east-1 --sso-session corp"
+assert_contains "the AWS CLI wrote the profile keys" "$aws_log" "aws configure set sso_account_id 111122223333 --profile dev"
+assert_contains "the AWS CLI wrote a nested key" "$aws_log" "aws configure set s3.multipart_threshold 64MB --profile dev"
+case "$aws_log" in
+    *"--profile p"$'\n'*|*"--profile p") fail "a profile named 'p' is not sent to the AWS CLI" ;;
+    *) pass "a profile named 'p' is not sent to the AWS CLI" ;;
+esac
+: > "${_case_dir}/aws.log"
+FAKE_AWS_LOG="${_case_dir}/aws.log" AWSCONFD_WRITER=auto PATH="${fake_bin}:${PATH}" \
+    "$BIN" add-sso other --start-url https://d-2.awsapps.com/start --sso-region eu-west-2 --non-interactive >/dev/null 2>&1
+assert_eq "the AWS CLI version is checked once per run" "1" "$(grep -c -- '--version' "${_case_dir}/aws.log")"
+assert_true "the AWS CLI never creates a credentials file" "$([[ ! -e "$HOME/.aws/credentials" ]] && echo 0 || echo 1)"
+export AWSCONFD_WRITER=builtin
+
+setup_case "p3_aws_profile_ignored"
+"$BIN" init -y >/dev/null 2>&1
+fake_bin="${_case_dir}/bin"
+make_fake_aws_bin "$fake_bin"
+AWS_PROFILE=other AWS_DEFAULT_PROFILE=other AWSCONFD_WRITER=auto PATH="${fake_bin}:${PATH}" \
+    "$BIN" add-profile r --type static --region eu-west-2 --output json --file 220-r.conf --non-interactive >/dev/null 2>&1
+assert_exit "AWS_PROFILE in the environment: add-profile exits 0" "0" "$?"
+assert_eq "AWS_PROFILE in the environment does not redirect writes" "[profile r]
+region = eu-west-2
+output = json" "$(cat "$CONFIG_D/220-r.conf")"
+
+setup_case "p3_credential_keys_refused"
+"$BIN" init -y >/dev/null 2>&1
+fake_bin="${_case_dir}/bin"
+make_fake_aws_bin "$fake_bin"
+before="$(tree_snapshot "$_case_home")"
+for writer in builtin auto; do
+    for pair in aws_access_key_id=AKIAEXAMPLE AWS_SECRET_ACCESS_KEY=x aws_session_token=x aws_security_token=x; do
+        out="$(AWSCONFD_WRITER=$writer PATH="${fake_bin}:${PATH}" "$BIN" add-profile r --type static --region eu-west-2 \
+            --output json --file 220-r.conf --set "$pair" --non-interactive 2>&1)"; rc=$?
+        assert_exit "${writer} writer: --set ${pair%%=*} exits 2" "2" "$rc"
+    done
+    out="$(AWSCONFD_WRITER=$writer PATH="${fake_bin}:${PATH}" "$BIN" add-sso corp --start-url https://d-1.awsapps.com/start \
+        --sso-region eu-west-2 --set aws_access_key_id=AKIAEXAMPLE --non-interactive 2>&1)"; rc=$?
+    assert_exit "${writer} writer: add-sso --set with a credential key exits 2" "2" "$rc"
+    assert_contains "${writer} writer: the refusal says why" "$out" "is a credential"
+done
+assert_eq "refused credential keys change no file" "$before" "$(tree_snapshot "$_case_home")"
+
+setup_case "p3_set_option_validation"
+"$BIN" init -y >/dev/null 2>&1
+before="$(tree_snapshot "$_case_home")"
+for bad in "region" "region=" "a.b.c=1" "=x" "bad key=1"; do
+    "$BIN" add-profile r --type static --region eu-west-2 --output json --file 220-r.conf --set "$bad" --non-interactive >/dev/null 2>&1
+    assert_exit "--set '${bad}' is refused with exit 2" "2" "$?"
+done
+assert_eq "refused --set values change no file" "$before" "$(tree_snapshot "$_case_home")"
+"$BIN" add-profile r --type static --region eu-west-2 --output json --file 220-r.conf \
+    --set "credential_process=/usr/bin/tool --flag=a" --non-interactive >/dev/null 2>&1
+assert_exit "--set keeps everything after the first = in the value" "0" "$?"
+assert_contains "--set value with = is written whole" "$(cat "$CONFIG_D/220-r.conf")" "credential_process = /usr/bin/tool --flag=a"
+
+setup_case "p3_old_cli_uses_builtin"
+"$BIN" init -y >/dev/null 2>&1
+fake_bin="${_case_dir}/bin"
+make_fake_aws_bin "$fake_bin"
+out="$(FAKE_AWS_VERSION=2.34.21 FAKE_AWS_LOG="${_case_dir}/aws.log" AWSCONFD_WRITER=auto PATH="${fake_bin}:${PATH}" \
+    "$BIN" --verbose add-profile r --type static --region eu-west-2 --output json --file 220-r.conf --non-interactive 2>&1)"; rc=$?
+assert_exit "AWS CLI 2.34.21: add-profile exits 0" "0" "$rc"
+assert_eq "AWS CLI 2.34.21: configure set is never called" "0" "$(grep -c 'configure set' "${_case_dir}/aws.log")"
+assert_contains "AWS CLI 2.34.21: --verbose says the built-in writer was used" "$out" "writer: built-in (AWS CLI 2.34.21 is older than 2.34.22)"
+assert_contains "AWS CLI 2.34.21: the fragment is written" "$(cat "$CONFIG_D/220-r.conf")" "region = eu-west-2"
+
+setup_case "p3_verbose_names_writer"
+"$BIN" init -y >/dev/null 2>&1
+fake_bin="${_case_dir}/bin"
+make_fake_aws_bin "$fake_bin"
+out="$(AWSCONFD_WRITER=auto PATH="${fake_bin}:${PATH}" "$BIN" --verbose add-profile r --type static --region eu-west-2 \
+    --output json --file 220-r.conf --non-interactive 2>&1)"
+assert_contains "--verbose names the AWS CLI writer" "$out" "writer: aws configure set (AWS CLI 2.42.7)"
+assert_contains "--verbose says which writer set each key" "$out" "set [profile r] region with aws configure set"
+out="$(AWSCONFD_WRITER=builtin "$BIN" --verbose add-profile s --type static --region eu-west-2 \
+    --output json --file 230-s.conf --non-interactive 2>&1)"
+assert_contains "--verbose names the built-in writer" "$out" "writer: built-in (AWSCONFD_WRITER=builtin)"
+
+setup_case "p3_no_cli_on_path"
+"$BIN" init -y >/dev/null 2>&1
+if PATH="/usr/bin:/bin" command -v aws >/dev/null 2>&1; then
+    printf '  [SKIP] no-AWS-CLI check (aws is in /usr/bin or /bin here)\n'
+else
+    out="$(AWSCONFD_WRITER=auto PATH="/usr/bin:/bin" "$BIN" --verbose add-profile r --type static --region eu-west-2 \
+        --output json --file 220-r.conf --non-interactive 2>&1)"; rc=$?
+    assert_exit "no AWS CLI: add-profile exits 0" "0" "$rc"
+    assert_contains "no AWS CLI: --verbose says why the built-in writer is used" "$out" "writer: built-in (the AWS CLI is not on PATH)"
+fi
+
+setup_case "p3_writer_setting"
+"$BIN" init -y >/dev/null 2>&1
+fake_bin="${_case_dir}/bin"
+make_fake_aws_bin "$fake_bin"
+before="$(tree_snapshot "$_case_home")"
+out="$(AWSCONFD_WRITER=sideways "$BIN" add-profile r --type static --region eu-west-2 --output json --file 220-r.conf --non-interactive 2>&1)"; rc=$?
+assert_exit "AWSCONFD_WRITER with an unknown value exits 2" "2" "$rc"
+assert_contains "AWSCONFD_WRITER with an unknown value says what is allowed" "$out" "auto, aws or builtin"
+out="$(FAKE_AWS_VERSION=2.30.0 AWSCONFD_WRITER=aws PATH="${fake_bin}:${PATH}" "$BIN" add-profile r --type static \
+    --region eu-west-2 --output json --file 220-r.conf --non-interactive 2>&1)"; rc=$?
+assert_exit "AWSCONFD_WRITER=aws with an old CLI exits 1" "1" "$rc"
+assert_contains "AWSCONFD_WRITER=aws with an old CLI names the minimum" "$out" "needs AWS CLI 2.34.22 or later"
+assert_eq "a refused writer setting changes no file" "$before" "$(tree_snapshot "$_case_home")"
+
+setup_case "p3_cli_failure_stops"
+"$BIN" init -y >/dev/null 2>&1
+"$BIN" add-profile r --type static --region eu-west-2 --output json --file 220-r.conf --non-interactive >/dev/null 2>&1
+fake_bin="${_case_dir}/bin"
+mkdir -p "$fake_bin"
+cat > "${fake_bin}/aws" << SCRIPT
+#!/bin/bash
+if [[ \${1:-} == "--version" ]]; then
+    exec "$FAKE_AWS" --version
+fi
+printf '\naws: [ERROR]: Unable to parse config file: x\n\n' >&2
+exit 255
+SCRIPT
+chmod +x "${fake_bin}/aws"
+before="$(tree_snapshot "$_case_home")"
+out="$(AWSCONFD_WRITER=auto PATH="${fake_bin}:${PATH}" "$BIN" add-profile r --type static --region us-east-1 \
+    --output json --file 220-r.conf --yes --non-interactive 2>&1)"; rc=$?
+assert_exit "a failing aws configure set stops add-profile" "1" "$rc"
+assert_contains "the failure names the exit code" "$out" "failed (exit 255); nothing was changed"
+assert_contains "the failure shows the CLI's message" "$out" "Unable to parse config file"
+assert_eq "a failing aws configure set changes no file" "$before" "$(tree_snapshot "$_case_home")"
+
+# p3_capture_run - a native edit to a plain key and to a nested block, then
+# a build that captures them.
+p3_capture_run() {
+    "$BIN" init -y >/dev/null 2>&1
+    set_drift_mode capture
+    cat > "$CONFIG_D/200-dev.conf" << 'FRAG'
+[profile dev]
+region = eu-west-2
+s3 =
+    max_concurrent_requests = 20
+# trailing note
+FRAG
+    "$BIN" build --quiet >/dev/null 2>&1
+    live_replace "region = eu-west-2" "region = us-east-1"
+    live_replace "max_concurrent_requests = 20" "max_concurrent_requests = 30"
+    local tmp="${_case_dir}/live.tmp"
+    awk '{ print } /^\[profile dev\]$/ { print "login_session = arn:aws:iam::111122223333:user/me" }' "$AWSCONFD_CONFIG_FILE" > "$tmp"
+    cat "$tmp" > "$AWSCONFD_CONFIG_FILE"
+    "$BIN" build --quiet >/dev/null 2>&1 || echo "capture build failed"
+}
+
+setup_case "p3_capture_builtin"
+capture_errors="$(p3_capture_run)"
+assert_eq "built-in writer: capture succeeds" "" "$capture_errors"
+builtin_capture="$(cat "$CONFIG_D/200-dev.conf")"
+assert_contains "capture writes the changed plain key" "$builtin_capture" "region = us-east-1"
+assert_contains "capture copies the changed nested block" "$builtin_capture" "    max_concurrent_requests = 30"
+assert_contains "capture adds the new key" "$builtin_capture" "login_session = arn:aws:iam::111122223333:user/me"
+
+setup_case "p3_capture_aws"
+fake_bin="${_case_dir}/bin"
+make_fake_aws_bin "$fake_bin"
+export PATH="${fake_bin}:${PATH}" AWSCONFD_WRITER=auto FAKE_AWS_LOG="${_case_dir}/aws.log"
+capture_errors="$(p3_capture_run)"
+export PATH="${PATH#"${fake_bin}:"}" AWSCONFD_WRITER=builtin
+unset FAKE_AWS_LOG
+assert_eq "aws configure set: capture succeeds" "" "$capture_errors"
+assert_eq "both writers capture to byte-identical fragments" "$builtin_capture" "$(cat "$CONFIG_D/200-dev.conf")"
+aws_log="$(cat "${_case_dir}/aws.log" 2>/dev/null)"
+assert_contains "capture sends a plain key change to the AWS CLI" "$aws_log" "aws configure set region us-east-1 --profile dev"
+case "$aws_log" in
+    *"s3"*) fail "capture copies a nested block itself" ;;
+    *) pass "capture copies a nested block itself" ;;
+esac
 
 # =============================================================================
 printf '\n=== Summary ===\n'

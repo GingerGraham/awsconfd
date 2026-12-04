@@ -6,6 +6,29 @@ All notable changes to awsconfd are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `add-sso` and `add-profile` take a repeatable `--set KEY=VALUE` for any
+  setting the wizards don't ask about, such as `credential_cache`,
+  `login_session` or `endpoint_url`. A dotted key writes a nested setting
+  (`--set s3.max_concurrent_requests=20`). Credential keys are refused.
+- `AWSCONFD_WRITER` (`auto`, `aws` or `builtin`) picks how keys are
+  written. `--verbose` says which writer ran.
+
+### Changed
+
+- When AWS CLI 2.34.22 or later is on `PATH`, `add-sso`, `add-profile` and
+  drift capture write keys with `aws configure set` against the fragment.
+  Without it, awsconfd's built-in writer, a copy of the AWS CLI's own,
+  produces the same fragment. The CLI never sees your credentials file or
+  `AWS_PROFILE`, and if it fails nothing is changed.
+- `add-sso` and `add-profile` now update an existing section in place, one
+  key at a time, instead of rewriting it in a fixed key order. Comments and
+  nested blocks such as `s3 =` inside the section are kept; before, the
+  nested blocks were dropped.
+- A key spelled with different capitals (`Region` for `region`) is renamed
+  when it's updated, rather than duplicated.
+
 ## [0.4.0] - 2026-12-03
 
 ### Added
