@@ -59,9 +59,12 @@ the live file, and a fresh build of the current fragments.
 | A key above the first section | Never captured; reported |
 
 A changed key is replaced where it stands in its fragment. An added key goes
-after the section's last key line, before trailing blank and comment lines,
-which is where `aws configure set` puts it. A key with nested settings (an
-`s3 =` block and the indented lines under it) moves as one unit. If a key
+after the section's last key line, before trailing blank and comment lines.
+Plain `key = value` changes are written with `aws configure set` when AWS
+CLI 2.34.22 or later is on `PATH`, and by awsconfd's built-in copy of the
+same writer otherwise. A key with nested settings (an `s3 =` block and the
+indented lines under it) is copied by awsconfd as one unit, because
+`aws configure set` can't remove a nested setting that was deleted. If a key
 and its fragment already hold the same value, there's nothing to do; the
 same change made in both places is not a conflict.
 

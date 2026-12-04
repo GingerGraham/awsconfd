@@ -1402,6 +1402,686 @@ _section_key_present() {
     return 1
 }
 
+# =============================================================================
+# KEY WRITER (plan P3)
+# =============================================================================
+# Every key that add-sso, add-profile and capture write goes through
+# _set_key. When AWS CLI v2.34.22 or later is on PATH, the key is written by
+# `aws configure set` against the fragment; otherwise by the built-in writer
+# below. The built-in writer is a port of the AWS CLI's own ConfigFileWriter
+# (the same port as tests/fake-aws, which is checked byte for byte against
+# the real CLI), so both writers produce the same fragment for the same
+# input. dev/aws-cli-offload-notes.md records the CLI behaviour this relies
+# on.
+#
+# AWSCONFD_WRITER picks the writer: auto (default), aws or builtin.
+
+readonly AWS_SET_MIN_VERSION="2.34.22"
+readonly CREDENTIAL_KEYS="aws_access_key_id aws_secret_access_key aws_session_token aws_security_token"
+
+# Resolved once per run by _writer_resolve: "aws" or "builtin".
+WRITER_RESOLVED=""
+AWS_CLI_VERSION=""
+
+# _version_at_least <have> <want> - numeric dotted-version comparison,
+# without sort -V.
+_version_at_least() {
+    local have_rest="$1" want_rest="$2"
+    local have_part want_part
+    while [[ -n $have_rest || -n $want_rest ]]; do
+        have_part="${have_rest%%.*}"
+        want_part="${want_rest%%.*}"
+        if [[ $have_rest == *.* ]]; then
+            have_rest="${have_rest#*.}"
+        else
+            have_rest=""
+        fi
+        if [[ $want_rest == *.* ]]; then
+            want_rest="${want_rest#*.}"
+        else
+            want_rest=""
+        fi
+        have_part="${have_part:-0}"
+        want_part="${want_part:-0}"
+        if [[ ! $have_part =~ ^[0-9]+$ || ! $want_part =~ ^[0-9]+$ ]]; then
+            return 1
+        fi
+        if [[ $((10#$have_part)) -gt $((10#$want_part)) ]]; then
+            return 0
+        fi
+        if [[ $((10#$have_part)) -lt $((10#$want_part)) ]]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
+# _aws_cli_version - prints X.Y.Z from `aws --version`, or nothing.
+# Version 1 prints to stderr, so both streams are read.
+_aws_cli_version() {
+    local out first
+    out="$(aws --version 2>&1 </dev/null)" || return 1
+    first="${out%%[[:space:]]*}"
+    case "$first" in
+        aws-cli/*) printf '%s\n' "${first#aws-cli/}" ;;
+        *) return 1 ;;
+    esac
+    return 0
+}
+
+# _writer_resolve - sets WRITER_RESOLVED once per run. Must run in the
+# current shell, never inside $( ), so the result is kept.
+_writer_resolve() {
+    [[ -n $WRITER_RESOLVED ]] && return 0
+    local wanted="${AWSCONFD_WRITER:-auto}"
+    case "$wanted" in
+        auto|aws|builtin) ;;
+        *)
+            _err "AWSCONFD_WRITER must be auto, aws or builtin (got '${wanted}')"
+            return 2
+            ;;
+    esac
+    if [[ $wanted == "builtin" ]]; then
+        WRITER_RESOLVED="builtin"
+        _verbose "writer: built-in (AWSCONFD_WRITER=builtin)"
+        return 0
+    fi
+    local reason=""
+    if ! command -v aws >/dev/null 2>&1; then
+        reason="the AWS CLI is not on PATH"
+    elif ! AWS_CLI_VERSION="$(_aws_cli_version)"; then
+        AWS_CLI_VERSION=""
+        reason="'aws --version' did not report a version"
+    elif ! _version_at_least "$AWS_CLI_VERSION" "$AWS_SET_MIN_VERSION"; then
+        reason="AWS CLI ${AWS_CLI_VERSION} is older than ${AWS_SET_MIN_VERSION}"
+    fi
+    if [[ -z $reason ]]; then
+        WRITER_RESOLVED="aws"
+        _verbose "writer: aws configure set (AWS CLI ${AWS_CLI_VERSION})"
+        return 0
+    fi
+    if [[ $wanted == "aws" ]]; then
+        _err "AWSCONFD_WRITER=aws, but ${reason} (needs AWS CLI ${AWS_SET_MIN_VERSION} or later)"
+        return 1
+    fi
+    WRITER_RESOLVED="builtin"
+    _verbose "writer: built-in (${reason})"
+    return 0
+}
+
+_is_credential_key() {
+    local key candidate
+    key="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    for candidate in $CREDENTIAL_KEYS; do
+        if [[ $candidate == "$key" ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# _set_key_check <key> <value> - validates a key and value for _set_key.
+# Prints the reason and returns 2 when they can't be written.
+_set_key_check() {
+    local key="$1" value="$2"
+    if [[ ! $key =~ ^[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)?$ ]]; then
+        _err "'${key}' is not a valid key name (use key or key.subkey)"
+        return 2
+    fi
+    if _is_credential_key "${key%%.*}" || _is_credential_key "${key#*.}"; then
+        _err "${key} is a credential; ${PROG} never writes credentials. Keep them in ~/.aws/credentials or use SSO"
+        return 2
+    fi
+    if [[ -z "$(_trim "$value")" ]]; then
+        _err "${key} needs a value (the AWS CLI has no way to unset a key)"
+        return 2
+    fi
+    case "$value" in
+        *$'\n'*|*$'\r'*)
+            _err "the value for ${key} must be on one line"
+            return 2
+            ;;
+    esac
+    return 0
+}
+
+# --- built-in writer: a port of the AWS CLI's ConfigFileWriter ------------
+# _CFW_LINES[] holds the file like Python's readlines(): each element is a
+# line with its "\n", except a final line with no newline.
+_CFW_LINES=()
+_CFW_KEY=""
+_CFW_SUBKEY=""
+_CFW_VALUE=""
+_CFW_PENDING=1
+_CFW_MATCH=""
+_CFW_OPTION_KEY=""
+_CFW_OPTION_INDENT=0
+_CFW_SECTION_START=0
+
+_cfw_read() {
+    local file="$1" line
+    _CFW_LINES=()
+    while IFS= read -r line; do
+        _CFW_LINES+=("${line}"$'\n')
+    done < "$file"
+    if [[ -n ${line:-} ]]; then
+        _CFW_LINES+=("$line")
+    fi
+    return 0
+}
+
+_cfw_write() {
+    local file="$1" i=0
+    : > "$file"
+    while [[ $i -lt ${#_CFW_LINES[@]} ]]; do
+        printf '%s' "${_CFW_LINES[$i]}" >> "$file"
+        i=$((i + 1))
+    done
+    return 0
+}
+
+# _cfw_insert_at <index> <text> - Python list.insert(): past the end appends.
+_cfw_insert_at() {
+    local index="$1" text="$2"
+    local -a updated=()
+    local i=0 inserted=0
+    while [[ $i -lt ${#_CFW_LINES[@]} ]]; do
+        if [[ $i -eq $index ]]; then
+            updated+=("$text")
+            inserted=1
+        fi
+        updated+=("${_CFW_LINES[$i]}")
+        i=$((i + 1))
+    done
+    if [[ $inserted -eq 0 ]]; then
+        updated+=("$text")
+    fi
+    _CFW_LINES=(${updated[@]+"${updated[@]}"})
+    return 0
+}
+
+# SECTION_REGEX = ^\s*\[(?P<header>[^]]+)\]  (sets _CFW_MATCH to group 0)
+_cfw_section_regex() {
+    local line="${1%$'\n'}"
+    local stripped="${line#"${line%%[![:space:]]*}"}"
+    local leading="${line%"$stripped"}"
+    _CFW_MATCH=""
+    [[ $stripped == "["* ]] || return 1
+    local rest="${stripped#\[}"
+    [[ $rest == *"]"* ]] || return 1
+    local header="${rest%%]*}"
+    [[ -n $header ]] || return 1
+    _CFW_MATCH="${leading}[${header}]"
+    return 0
+}
+
+# OPTION_REGEX = (?P<option>[^:=][^:=]*)\s*(?P<vi>[:=])\s*(?P<value>.*)$
+# used with search(). Sets _CFW_OPTION_KEY (stripped) and _CFW_OPTION_INDENT.
+_cfw_option_regex() {
+    local line="${1%$'\n'}"
+    local from_start="${line#"${line%%[!:=]*}"}"
+    _CFW_OPTION_KEY=""
+    _CFW_OPTION_INDENT=0
+    [[ -n $from_start ]] || return 1
+    [[ $from_start == *[:=]* ]] || return 1
+    local option="${from_start%%[:=]*}"
+    local option_lstripped="${option#"${option%%[![:space:]]*}"}"
+    _CFW_OPTION_INDENT=$((${#option} - ${#option_lstripped}))
+    _CFW_OPTION_KEY="$(_trim "$option")"
+    return 0
+}
+
+_cfw_new_values_text() {
+    local indent="$1"
+    if [[ $_CFW_PENDING -eq 0 ]]; then
+        return 0
+    fi
+    if [[ -n $_CFW_SUBKEY ]]; then
+        printf '%s%s =\n%s    %s = %s\n' "$indent" "$_CFW_KEY" "$indent" "$_CFW_SUBKEY" "$_CFW_VALUE"
+    else
+        printf '%s%s = %s\n' "$indent" "$_CFW_KEY" "$_CFW_VALUE"
+    fi
+    return 0
+}
+
+_cfw_insert_new_values() {
+    local line_number="$1" text
+    text="$(_cfw_new_values_text ""; printf 'x')"
+    text="${text%x}"
+    _CFW_PENDING=0
+    _cfw_insert_at $((line_number + 1)) "$text"
+    return 0
+}
+
+_cfw_insert_new_subvalue() {
+    local line_number="$1" text=""
+    if [[ $_CFW_PENDING -eq 1 ]]; then
+        text="    ${_CFW_SUBKEY} = ${_CFW_VALUE}"$'\n'
+    fi
+    _CFW_PENDING=0
+    _cfw_insert_at $((line_number + 1)) "$text"
+    return 0
+}
+
+_cfw_write_new_section() {
+    local section="$1" file="$2"
+    if [[ -s $file && -n "$(tail -c 1 "$file")" ]]; then
+        printf '\n' >> "$file"
+    fi
+    {
+        printf '[%s]\n' "$section"
+        _cfw_new_values_text ""
+    } >> "$file"
+    _CFW_PENDING=0
+    return 0
+}
+
+_cfw_matches_section() {
+    local matched="$1" section="$2"
+    [[ $matched == "[${section}]" ]] && return 0
+    if [[ $section == *" "* ]]; then
+        local first="${section%% *}" rest="${section#* }"
+        [[ $matched == "[${first} \"${rest}\"]" ]] && return 0
+    fi
+    return 1
+}
+
+_cfw_find_section_start() {
+    local section="$1" i=0 line stripped
+    while [[ $i -lt ${#_CFW_LINES[@]} ]]; do
+        line="${_CFW_LINES[$i]}"
+        stripped="$(_trim "$line")"
+        if [[ $stripped == "#"* || $stripped == ";"* ]]; then
+            i=$((i + 1))
+            continue
+        fi
+        if _cfw_section_regex "$line" && _cfw_matches_section "$_CFW_MATCH" "$section"; then
+            _CFW_SECTION_START=$i
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# Returns 1 where the real CLI fails (a nested key with nothing after it).
+_cfw_update_subattributes() {
+    local index="$1" starting_indent="$2"
+    local i=$((index + 1)) current_indent="" line
+    while [[ $i -lt ${#_CFW_LINES[@]} ]]; do
+        line="${_CFW_LINES[$i]}"
+        if _cfw_option_regex "$line"; then
+            current_indent=$_CFW_OPTION_INDENT
+            if [[ $_CFW_PENDING -eq 1 && $_CFW_OPTION_KEY == "$_CFW_SUBKEY" ]]; then
+                local pad=""
+                while [[ ${#pad} -lt $current_indent ]]; do
+                    pad="${pad} "
+                done
+                _CFW_LINES[$i]="${pad}${_CFW_OPTION_KEY} = ${_CFW_VALUE}"$'\n'
+                _CFW_PENDING=0
+            fi
+        fi
+        [[ -n $current_indent ]] || return 1
+        if [[ $starting_indent -eq $current_indent ]] || _cfw_section_regex "$line"; then
+            _cfw_insert_new_subvalue $((i - 1))
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    [[ -n $current_indent ]] || return 1
+    if [[ $starting_indent -ne $current_indent ]]; then
+        _cfw_insert_new_subvalue $((i - 1))
+    fi
+    return 0
+}
+
+# Returns 1 when the section is absent, 2 where the real CLI fails.
+_cfw_update_section_contents() {
+    local section="$1"
+    _cfw_find_section_start "$section" || return 1
+    local last_matching_line=$_CFW_SECTION_START
+    local j=$((_CFW_SECTION_START + 1)) line
+    while [[ $j -lt ${#_CFW_LINES[@]} ]]; do
+        line="${_CFW_LINES[$j]}"
+        if _cfw_section_regex "$line"; then
+            _cfw_insert_new_values "$last_matching_line"
+            return 0
+        fi
+        if _cfw_option_regex "$line"; then
+            last_matching_line=$j
+            if [[ $_CFW_PENDING -eq 1 && $_CFW_OPTION_KEY == "$_CFW_KEY" ]]; then
+                if [[ -z $_CFW_SUBKEY ]]; then
+                    _CFW_LINES[$j]="${_CFW_OPTION_KEY} = ${_CFW_VALUE}"$'\n'
+                    _CFW_PENDING=0
+                else
+                    _cfw_update_subattributes "$j" "$_CFW_OPTION_INDENT" || return 2
+                    return 0
+                fi
+            fi
+        fi
+        j=$((j + 1))
+    done
+    if [[ $_CFW_PENDING -eq 1 ]]; then
+        local last_index=$((${#_CFW_LINES[@]} - 1))
+        if [[ ${_CFW_LINES[$last_index]} != *$'\n' ]]; then
+            _CFW_LINES+=($'\n')
+        fi
+        _cfw_insert_new_values $((last_matching_line + 1))
+    fi
+    return 0
+}
+
+# _builtin_set <file> <header> <key> <subkey> <value>
+_builtin_set() {
+    local file="$1" section="$2"
+    _CFW_KEY="$3"
+    _CFW_SUBKEY="$4"
+    _CFW_VALUE="$5"
+    _CFW_PENDING=1
+    if [[ ! -f $file ]]; then
+        mkdir -p "$(dirname "$file")"
+        (umask 077 && : > "$file")
+        _cfw_write_new_section "$section" "$file"
+        return 0
+    fi
+    _cfw_read "$file"
+    local rc=0
+    _cfw_update_section_contents "$section" || rc=$?
+    case $rc in
+        0) _cfw_write "$file" ;;
+        1) _cfw_write_new_section "$section" "$file" ;;
+        *)
+            _err "the built-in writer could not update ${_CFW_KEY} in [${section}]: a nested block is empty"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# _aws_set <file> <header> <key> <value>
+# Runs `aws configure set` with AWS_CONFIG_FILE pointed at <file>. The child
+# gets no AWS_PROFILE or AWS_DEFAULT_PROFILE, and an empty credentials file
+# of its own, so it can't reach the real ~/.aws/credentials.
+_aws_set() {
+    local file="$1" header="$2" key="$3" value="$4"
+    local selector name
+    _classify_header "$header"
+    case "$HDR_TYPE" in
+        profile) selector="--profile"; name="$HDR_NAME" ;;
+        sso-session) selector="--sso-session"; name="$HDR_NAME" ;;
+        *)
+            _err "aws configure set can't write [${header}]"
+            return 1
+            ;;
+    esac
+    local work rc=0 errors
+    work="$(mktemp -d "${TMPDIR:-/tmp}/.awsconfd-aws.XXXXXX")"
+    : > "${work}/credentials"
+    chmod 0600 "${work}/credentials"
+    errors="$(
+        unset AWS_PROFILE AWS_DEFAULT_PROFILE
+        AWS_CONFIG_FILE="$file" AWS_SHARED_CREDENTIALS_FILE="${work}/credentials" \
+            aws configure set "$key" "$value" "$selector" "$name" 2>&1 >/dev/null </dev/null
+    )" || rc=$?
+    if [[ $rc -eq 0 && -s "${work}/credentials" ]]; then
+        rc=1
+        errors="the AWS CLI wrote to the credentials file"
+    fi
+    rm -rf "$work"
+    if [[ $rc -ne 0 ]]; then
+        _err "aws configure set ${key} for [${header}] failed (exit ${rc}); nothing was changed"
+        if [[ -n $errors ]]; then
+            local line
+            while IFS= read -r line; do
+                if [[ -n $line ]]; then
+                    _err "  aws: ${line}"
+                fi
+            done <<< "$errors"
+        fi
+        return 1
+    fi
+    return 0
+}
+
+# True when `aws configure set` would write <key> to <header> under the same
+# section name awsconfd uses. It would not for [profile default] (the CLI
+# writes [default]), for names that are substrings of "plugins" (the CLI
+# writes a bare [p]), for names with blanks (the CLI quotes them), or for a
+# dotted key whose first part is one of those names.
+_aws_set_fits() {
+    local header="$1" key="$2"
+    _classify_header "$header"
+    case "$HDR_TYPE" in
+        sso-session) return 0 ;;
+        profile) ;;
+        *) return 1 ;;
+    esac
+    local name="$HDR_NAME"
+    [[ $name == "default" ]] && return 1
+    [[ $name == *[[:blank:]]* ]] && return 1
+    [[ "plugins" == *"$name"* ]] && return 1
+    if [[ $key == *.* ]]; then
+        local first="${key%%.*}"
+        [[ $first == "default" || $first == "profile" ]] && return 1
+        [[ "plugins" == *"$first"* ]] && return 1
+    fi
+    return 0
+}
+
+# _set_key_prepare <file> <header> <key>
+# The steps both writers share, so they start from the same file:
+# - a missing section is appended with a blank line before it (the CLI
+#   would append it with none);
+# - a header written with extra spaces, which the CLI would not find, is
+#   rewritten as [header];
+# - a top-level key spelled with different capitals (Region for region) is
+#   renamed, because the CLI matches keys case-sensitively but parses them
+#   case-insensitively, and would add an unparseable duplicate.
+_set_key_prepare() {
+    local file="$1" header="$2" key="$3"
+    local top="${key%%.*}"
+    if [[ ! -f $file ]] || ! _section_extent "$file" "$header"; then
+        mkdir -p "$(dirname "$file")"
+        if [[ ! -f $file ]]; then
+            (umask 077 && : > "$file")
+        fi
+        if [[ -s $file ]]; then
+            if [[ -n "$(tail -c 1 "$file")" ]]; then
+                printf '\n' >> "$file"
+            fi
+            printf '\n' >> "$file"
+        fi
+        printf '[%s]\n' "$header" >> "$file"
+        return 0
+    fi
+    local changed=0 n=${#LINES[@]}
+    if [[ "${LINES[$((SECTION_START - 1))]}" != "[${header}]" ]]; then
+        LINES[SECTION_START - 1]="[${header}]"
+        changed=1
+    fi
+    local lower_top idx line
+    lower_top="$(printf '%s' "$top" | tr '[:upper:]' '[:lower:]')"
+    idx=$((SECTION_START + 1))
+    while [[ $idx -le $SECTION_END ]]; do
+        line="${LINES[$((idx - 1))]}"
+        if [[ $line == "${line#[[:space:]]}" ]] && [[ $line =~ ^([A-Za-z0-9_.-]+)([[:space:]]*=.*)$ ]]; then
+            local found="${BASH_REMATCH[1]}" rest="${BASH_REMATCH[2]}"
+            if [[ $found != "$top" ]] && [[ "$(printf '%s' "$found" | tr '[:upper:]' '[:lower:]')" == "$lower_top" ]]; then
+                LINES[idx - 1]="${top}${rest}"
+                changed=1
+            fi
+        fi
+        idx=$((idx + 1))
+    done
+    if [[ $changed -eq 1 ]]; then
+        local tmp i=1
+        tmp="$(mktemp "$(dirname "$file")/.awsconfd.XXXXXX")"
+        : > "$tmp"
+        while [[ $i -le $n ]]; do
+            printf '%s\n' "${LINES[$((i - 1))]}" >> "$tmp"
+            i=$((i + 1))
+        done
+        chmod 0600 "$tmp"
+        mv "$tmp" "$file"
+    fi
+    return 0
+}
+
+# _set_key <file> <header> <key> <value>
+# Writes one key into a section of <file>, creating the section and the
+# file when needed. <key> is "key" or "key.subkey" (a nested setting, as
+# `aws configure set s3.max_concurrent_requests 10` writes it). Callers
+# work on a staged copy of the fragment and install it afterwards.
+_set_key() {
+    local file="$1" header="$2" key="$3" value="$4"
+    _set_key_check "$key" "$value" || return $?
+    _writer_resolve || return $?
+    _set_key_prepare "$file" "$header" "$key"
+    local top="${key%%.*}" sub=""
+    if [[ $key == *.* ]]; then
+        sub="${key#*.}"
+    fi
+    if [[ $WRITER_RESOLVED == "aws" ]] && _aws_set_fits "$header" "$key"; then
+        _verbose "set [${header}] ${key} with aws configure set"
+        _aws_set "$file" "$header" "$key" "$value" || return 1
+    else
+        if [[ $WRITER_RESOLVED == "aws" ]]; then
+            _verbose "set [${header}] ${key} with the built-in writer (the AWS CLI would name this section differently)"
+        else
+            _verbose "set [${header}] ${key} with the built-in writer"
+        fi
+        _builtin_set "$file" "$header" "$top" "$sub" "$value" || return 1
+    fi
+    chmod 0600 "$file" 2>/dev/null || true
+    return 0
+}
+
+# _parse_set_option <key=value> - for the repeatable --set flag. Appends to
+# SET_KEYS[]/SET_VALS[]; returns 2 with a message when the pair can't be
+# written.
+SET_KEYS=()
+SET_VALS=()
+_parse_set_option() {
+    local pair="$1"
+    if [[ $pair != *=* ]]; then
+        _err "--set expects key=value (got '${pair}')"
+        return 2
+    fi
+    local key value
+    key="$(_trim "${pair%%=*}")"
+    value="${pair#*=}"
+    _set_key_check "$key" "$value" || return $?
+    SET_KEYS+=("$key")
+    SET_VALS+=("$value")
+    return 0
+}
+
+# _stage_section_write <target> <header> <canonical_key_list>
+# Copies <target> (if it exists) to a staging directory and writes
+# RENDER_KEYS[]/RENDER_VALS[] into <header> there with _set_key: keys in
+# the canonical list first, in that order, then the rest as given (--set
+# extras). Empty values are skipped. Sets STAGE_DIR and STAGED_FILE; the caller
+# installs STAGED_FILE with _install_staged and removes STAGE_DIR.
+STAGE_DIR=""
+STAGED_FILE=""
+_stage_section_write() {
+    local target="$1" header="$2" canon="$3"
+    STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/.awsconfd-stage.XXXXXX")"
+    STAGED_FILE="${STAGE_DIR}/$(basename "$target")"
+    if [[ -f $target ]]; then
+        cp -p "$target" "$STAGED_FILE"
+    fi
+    # Write order: indexes into RENDER_KEYS[], canonical keys first.
+    local -a order=()
+    local k i in_canon
+    for k in $canon; do
+        i=0
+        while [[ $i -lt ${#RENDER_KEYS[@]} ]]; do
+            if [[ "${RENDER_KEYS[$i]}" == "$k" ]]; then
+                order+=("$i")
+            fi
+            i=$((i + 1))
+        done
+    done
+    i=0
+    while [[ $i -lt ${#RENDER_KEYS[@]} ]]; do
+        in_canon=0
+        for k in $canon; do
+            if [[ "${RENDER_KEYS[$i]}" == "$k" ]]; then
+                in_canon=1
+            fi
+        done
+        if [[ $in_canon -eq 0 ]]; then
+            order+=("$i")
+        fi
+        i=$((i + 1))
+    done
+    local rc=0
+    for i in ${order[@]+"${order[@]}"}; do
+        if [[ -n "${RENDER_VALS[$i]}" ]]; then
+            _set_key "$STAGED_FILE" "$header" "${RENDER_KEYS[$i]}" "${RENDER_VALS[$i]}" || rc=$?
+            if [[ $rc -ne 0 ]]; then
+                rm -rf "$STAGE_DIR"
+                STAGE_DIR=""
+                return $rc
+            fi
+        fi
+    done
+    return 0
+}
+
+# _install_staged <staged> <target> - atomic replace of <target>, mode 0600.
+_install_staged() {
+    local staged="$1" target="$2" tmp
+    mkdir -p "$(dirname "$target")"
+    tmp="$(mktemp "$(dirname "$target")/.awsconfd.XXXXXX")"
+    cat "$staged" > "$tmp"
+    chmod 0600 "$tmp"
+    mv "$tmp" "$target"
+    return 0
+}
+
+# _capture_scalar_unit <unit-file> - true when the unit is one
+# "key = value" line that _set_key can write. Sets CAPTURE_UNIT_VALUE.
+CAPTURE_UNIT_VALUE=""
+_capture_scalar_unit() {
+    local unit="$1" line count=0 first=""
+    CAPTURE_UNIT_VALUE=""
+    while IFS= read -r line || [[ -n $line ]]; do
+        count=$((count + 1))
+        first="$line"
+    done < "$unit"
+    [[ $count -eq 1 ]] || return 1
+    [[ $first =~ ^([A-Za-z0-9_-]+)[[:space:]]*=(.*)$ ]] || return 1
+    CAPTURE_UNIT_VALUE="$(_trim "${BASH_REMATCH[2]}")"
+    [[ -n $CAPTURE_UNIT_VALUE ]] || return 1
+    case "$CAPTURE_UNIT_VALUE" in
+        *$'\r'*) return 1 ;;
+    esac
+    return 0
+}
+
+# _section_key_nested <file> <header> <key> - true when the top-level key
+# has indented lines under it.
+_section_key_nested() {
+    local file="$1" header="$2" key="$3"
+    _section_extent "$file" "$header" || return 1
+    local idx=$((SECTION_START + 1)) line in_key=0
+    while [[ $idx -le $SECTION_END ]]; do
+        line="${LINES[$((idx - 1))]}"
+        if [[ $line == "${line#[[:space:]]}" ]]; then
+            in_key=0
+            if [[ $line =~ ^([A-Za-z0-9_.-]+)[[:space:]]*= ]] && [[ "${BASH_REMATCH[1]}" == "$key" ]]; then
+                in_key=1
+            fi
+        elif [[ $in_key -eq 1 && -n "$(_trim "$line")" ]]; then
+            return 0
+        fi
+        idx=$((idx + 1))
+    done
+    return 1
+}
+
 # _capture_owner <dir> <header>
 # Prints the fragment in <dir> that holds the section, if any.
 _capture_owner() {
@@ -1616,7 +2296,20 @@ _capture_run() {
         esac
         case "$op" in
             set-key)
-                _section_set_key "$owner" "$header" "$key" "$body"
+                # A plain key = value goes through _set_key (the AWS CLI when
+                # present). A key with nested lines, on either side, is
+                # copied as one unit: configure set can't drop stale
+                # sub-keys.
+                if _capture_scalar_unit "$body" && ! _section_key_nested "$owner" "$header" "$key"; then
+                    local set_rc=0
+                    _set_key "$owner" "$header" "$key" "$CAPTURE_UNIT_VALUE" || set_rc=$?
+                    if [[ $set_rc -ne 0 ]]; then
+                        apply_failed=1
+                        break
+                    fi
+                else
+                    _section_set_key "$owner" "$header" "$key" "$body"
+                fi
                 CAPTURE_REPORT+=("  captured key:    [${header}] ${key} -> $(basename "$owner")")
                 CAPTURE_COUNT=$((CAPTURE_COUNT + 1))
                 ;;
@@ -3480,8 +4173,15 @@ _target_fragment_for_label() {
 
 cmd_add_sso() {
     local name="" start_url="" sso_region="" scopes="sso:account:access" file=""
+    local -a set_keys=() set_vals=()
+    SET_KEYS=(); SET_VALS=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            --set)
+                [[ $# -ge 2 ]] || { _err "add-sso: --set needs key=value"; return 2; }
+                _parse_set_option "$2" || return 2
+                shift 2
+                ;;
             --start-url) start_url="$2"; shift 2 ;;
             --sso-region) sso_region="$2"; shift 2 ;;
             --scopes) scopes="$2"; shift 2 ;;
@@ -3492,9 +4192,14 @@ cmd_add_sso() {
             *) name="$1"; shift ;;
         esac
     done
+    if [[ ${#SET_KEYS[@]} -gt 0 ]]; then
+        set_keys=("${SET_KEYS[@]}")
+        set_vals=("${SET_VALS[@]}")
+    fi
 
     [[ -d $AWSCONFD_CONFIG_DIR ]] || { _err "config.d not found; run '${PROG} init' first"; return 1; }
     _refuse_if_drift add-sso || return $EXIT_DRIFT
+    _writer_resolve || return $?
     _scheme_load || true
 
     if [[ -z $name ]]; then
@@ -3553,45 +4258,45 @@ cmd_add_sso() {
     fi
 
     local header="sso-session ${name}"
-    EXISTING_KEYS=(); EXISTING_VALS=()
     local is_update=0
     if [[ -f $file ]] && _section_exists "$file" "$header"; then
         is_update=1
-        _load_existing_section_keys "$file" "$header"
         _info "existing [${header}]:"
         _section_read "$file" "$header" >&2
     fi
 
     RENDER_KEYS=(sso_start_url sso_region sso_registration_scopes)
     RENDER_VALS=("$start_url" "$sso_region" "$scopes")
+    if [[ ${#set_keys[@]} -gt 0 ]]; then
+        RENDER_KEYS+=("${set_keys[@]}")
+        RENDER_VALS+=("${set_vals[@]}")
+    fi
 
-    local body
-    body="$(mktemp "${AWSCONFD_CONFIG_DIR}/.awsconfd.XXXXXX")"
-    trap 'rm -f "$body"' EXIT INT TERM
-    _render_section "$header" "$SSO_SESSION_CANON" "$body"
+    local rc=0
+    _stage_section_write "$file" "$header" "$SSO_SESSION_CANON" || rc=$?
+    [[ $rc -eq 0 ]] || return $rc
+    trap 'rm -rf "$STAGE_DIR"' EXIT INT TERM
 
     if [[ $is_update -eq 1 ]]; then
         _info "proposed [${header}]:"
-        cat "$body" >&2
+        _section_read "$STAGED_FILE" "$header" >&2
         if [[ $NON_INTERACTIVE -eq 1 && $ASSUME_YES -eq 0 ]]; then
-            rm -f "$body"
+            rm -rf "$STAGE_DIR"
             trap - EXIT INT TERM
             _err "section exists; re-run with --yes to update, or --non-interactive alone will abort"
             return 2
         fi
         if ! _confirm "update this section?" 0; then
-            rm -f "$body"
+            rm -rf "$STAGE_DIR"
             trap - EXIT INT TERM
             _info "not updated"
             return 0
         fi
     fi
 
-    mkdir -p "$(dirname "$file")"
-    _section_upsert "$file" "$header" "$body"
-    rm -f "$body"
+    _install_staged "$STAGED_FILE" "$file"
+    rm -rf "$STAGE_DIR"
     trap - EXIT INT TERM
-    chmod 0600 "$file" 2>/dev/null || true
 
     _success "wrote [${header}] to $(basename "$file")"
     cmd_build
@@ -3680,9 +4385,16 @@ cmd_add_profile() {
     local sso_session="" sso_account_id="" sso_role_name=""
     local role_arn="" source_profile="" credential_source="" mfa_serial="" external_id="" duration_seconds=""
     local credential_process="" region="" output=""
+    local -a set_keys=() set_vals=()
+    SET_KEYS=(); SET_VALS=()
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
+            --set)
+                [[ $# -ge 2 ]] || { _err "add-profile: --set needs key=value"; return 2; }
+                _parse_set_option "$2" || return 2
+                shift 2
+                ;;
             --type) type="$2"; shift 2 ;;
             --file) file_opt="$2"; shift 2 ;;
             --label) label_opt="$2"; shift 2 ;;
@@ -3704,9 +4416,14 @@ cmd_add_profile() {
             *) name="$1"; shift ;;
         esac
     done
+    if [[ ${#SET_KEYS[@]} -gt 0 ]]; then
+        set_keys=("${SET_KEYS[@]}")
+        set_vals=("${SET_VALS[@]}")
+    fi
 
     [[ -d $AWSCONFD_CONFIG_DIR ]] || { _err "config.d not found; run '${PROG} init' first"; return 1; }
     _refuse_if_drift add-profile || return $EXIT_DRIFT
+    _writer_resolve || return $?
     _scheme_load || true
 
     if [[ -z $name ]]; then
@@ -3856,40 +4573,41 @@ cmd_add_profile() {
     fi
 
     local header="profile ${name}"
-    EXISTING_KEYS=(); EXISTING_VALS=()
     local is_update=0
     if [[ -f $PLACEMENT_FILE ]] && _section_exists "$PLACEMENT_FILE" "$header"; then
         is_update=1
-        _load_existing_section_keys "$PLACEMENT_FILE" "$header"
         _info "existing [${header}]:"
         _section_read "$PLACEMENT_FILE" "$header" >&2
     fi
 
-    local body
-    body="$(mktemp "${AWSCONFD_CONFIG_DIR}/.awsconfd.XXXXXX")"
-    trap 'rm -f "$body"' EXIT INT TERM
-    _render_section "$header" "$canon" "$body"
+    if [[ ${#set_keys[@]} -gt 0 ]]; then
+        RENDER_KEYS+=("${set_keys[@]}")
+        RENDER_VALS+=("${set_vals[@]}")
+    fi
+
+    local rc=0
+    _stage_section_write "$PLACEMENT_FILE" "$header" "$canon" || rc=$?
+    [[ $rc -eq 0 ]] || return $rc
+    trap 'rm -rf "$STAGE_DIR"' EXIT INT TERM
 
     if [[ $is_update -eq 1 ]]; then
         _info "proposed [${header}]:"
-        cat "$body" >&2
+        _section_read "$STAGED_FILE" "$header" >&2
         if [[ $NON_INTERACTIVE -eq 1 && $ASSUME_YES -eq 0 ]]; then
-            rm -f "$body"; trap - EXIT INT TERM
+            rm -rf "$STAGE_DIR"; trap - EXIT INT TERM
             _err "section exists; re-run with --yes to update"
             return 2
         fi
         if ! _confirm "update this section?" 0; then
-            rm -f "$body"; trap - EXIT INT TERM
+            rm -rf "$STAGE_DIR"; trap - EXIT INT TERM
             _info "not updated"
             return 0
         fi
     fi
 
-    mkdir -p "$(dirname "$PLACEMENT_FILE")"
-    _section_upsert "$PLACEMENT_FILE" "$header" "$body"
-    rm -f "$body"
+    _install_staged "$STAGED_FILE" "$PLACEMENT_FILE"
+    rm -rf "$STAGE_DIR"
     trap - EXIT INT TERM
-    chmod 0600 "$PLACEMENT_FILE" 2>/dev/null || true
 
     _scheme_auto_register_prefix_for_file "$PLACEMENT_FILE"
 
@@ -4938,6 +5656,9 @@ COMMANDS
     init                  Create config.d, import any existing config, build
     add-sso [NAME]        Add or update an [sso-session] block
     add-profile [NAME]    Add or update a [profile] block
+                          both take --set KEY=VALUE (repeatable) for any
+                          other setting, e.g. --set credential_cache=...
+                          or --set s3.max_concurrent_requests=20
     apply --spec FILE|-   Create fragments from a spec file, then build
                           add --force-modern-layout to modernize legacy
                           explicit 2-digit layout entries in place
@@ -4979,6 +5700,13 @@ GLOBAL OPTIONS
         --config-file F   Override ~/.aws/config
         --no-color        Disable coloured output
     Global options are accepted before or after the command.
+
+ENVIRONMENT
+    AWSCONFD_WRITER       How add-sso, add-profile and capture write keys:
+                          auto (default) uses 'aws configure set' when AWS
+                          CLI ${AWS_SET_MIN_VERSION} or later is on PATH, and the
+                          built-in writer otherwise; aws or builtin forces
+                          one. Both produce the same fragments.
 
 FILES
     ~/.aws/config                     Generated. Do not edit.

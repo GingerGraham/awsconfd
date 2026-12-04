@@ -47,6 +47,9 @@ Flag back rather than reinterpreting any of these away:
   `install.sh`: `declare -A`, `mapfile`, `readarray`, `local -n`, `sed -i`,
   `readlink -f`, `realpath`, `stat -c`, `stat -f`, `grep -P`, `sort -V`,
   `${x,,}`, `${x^^}`, `jq`, `yq` (enforced by `tests/run-tests.sh`).
+- **The AWS CLI is optional.** Any use of `aws` needs a built-in fallback
+  that gives the same result (for key writes, byte-identical fragments).
+  Tests use `tests/fake-aws`, never the runner's own `aws`.
 - **`--dry-run` writes nothing**, in every command: preview, or refuse with
   exit 2. Never a silent no-op.
 - **Prompts** go through `_prompt_user`/`_confirm`, read `/dev/tty`, and
