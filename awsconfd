@@ -7,7 +7,7 @@
 set -euo pipefail
 
 readonly PROG="awsconfd"
-readonly VERSION="0.3.1"
+readonly VERSION="0.5.0"
 
 # nullglob is set once, globally, here - never inside a subshell, never
 # toggled elsewhere. An unmatched "*.conf" glob then expands to nothing
