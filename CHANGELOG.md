@@ -6,6 +6,8 @@ All notable changes to awsconfd are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-04
+
 ### Added
 
 - `add-sso` and `add-profile` take a repeatable `--set KEY=VALUE` for any
