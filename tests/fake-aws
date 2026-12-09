@@ -7,6 +7,8 @@
 #   aws --version
 #   aws configure set <varname> <value> [--profile NAME | --sso-session NAME]
 #   aws configure list-profiles
+#   aws configure sso [--profile NAME]      (scripted, see FAKE_AWS_WIZARD)
+#   aws configure sso-session               (scripted, see FAKE_AWS_WIZARD)
 #
 # `configure set` is a port of the AWS CLI's ConfigFileWriter, so it edits
 # files the way the real CLI does, quirks included: where new keys and
@@ -24,6 +26,19 @@
 #                     line per call, arguments shell-quoted.
 #   FAKE_AWS_EXIT     if set, exit with this code after logging and do
 #                     nothing else (simulates a broken CLI).
+#   FAKE_AWS_WIZARD   for `configure sso` and `configure sso-session`: a
+#                     file whose text the wizard appends to the config
+#                     file, as if a person had answered its prompts. The
+#                     real wizards write through the same ConfigFileWriter,
+#                     which appends new sections at the end of the file.
+#                     Unset means the person accepted every existing value
+#                     and nothing changed. The wizards also record whether
+#                     their stdin is a terminal in FAKE_AWS_LOG.
+#   FAKE_AWS_WIZARD_SEEN  if set, the wizards copy the config file they were
+#                     given to this path before changing it.
+#   FAKE_AWS_WIZARD_EXIT  if set, the wizards exit with this code without
+#                     writing (a person pressing Ctrl-C, or a failed
+#                     sign-in).
 #
 # Written for bash 3.2 like the rest of the repo.
 set -u
@@ -647,6 +662,26 @@ case "${POSITIONAL[1]}" in
         ;;
     list-profiles)
         _cmd_list_profiles
+        ;;
+    sso|sso-session)
+        if [[ -n ${FAKE_AWS_LOG:-} ]]; then
+            if [[ -t 0 ]]; then
+                printf 'wizard stdin: terminal\n' >> "$FAKE_AWS_LOG"
+            else
+                printf 'wizard stdin: not a terminal\n' >> "$FAKE_AWS_LOG"
+            fi
+            printf 'wizard config: %s\n' "$CONFIG_FILE" >> "$FAKE_AWS_LOG"
+        fi
+        if [[ -n ${FAKE_AWS_WIZARD_SEEN:-} ]]; then
+            cp "$CONFIG_FILE" "$FAKE_AWS_WIZARD_SEEN" 2>/dev/null || : > "$FAKE_AWS_WIZARD_SEEN"
+        fi
+        if [[ -n ${FAKE_AWS_WIZARD_EXIT:-} ]]; then
+            exit "$FAKE_AWS_WIZARD_EXIT"
+        fi
+        if [[ -n ${FAKE_AWS_WIZARD:-} ]]; then
+            mkdir -p "$(dirname "$CONFIG_FILE")"
+            cat "$FAKE_AWS_WIZARD" >> "$CONFIG_FILE"
+        fi
         ;;
     *)
         _param_error "argument subcommand: Found invalid choice '${POSITIONAL[1]}'"
