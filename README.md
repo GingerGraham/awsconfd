@@ -107,9 +107,12 @@ aws configure list-profiles
 `init` creates `~/.aws/config.d/`, imports any existing hand-written
 `~/.aws/config` (backed up first, split into `990-imported.conf`, never
 touched again unless you explicitly ask `awsconfd` to update a section in
-it), and does a first build. `add-sso`/`add-profile` are small wizards that
-write or update one `[section]` block at a time - run with no flags and
-they'll prompt; pass flags for scripted, non-interactive use.
+it), and does a first build. `add-sso`/`add-profile` write or update one
+`[section]` block at a time. Run with no flags on a terminal and they
+prompt: through the AWS CLI's own wizards when it's installed (see
+[Using native AWS CLI commands with awsconfd](#using-native-aws-cli-commands-with-awsconfd)),
+or through awsconfd's prompts otherwise. Pass flags for scripted,
+non-interactive use.
 
 For a legacy IAM role chain rooted in `~/.aws/credentials`, use the same
 `add-profile` entry point:
@@ -363,6 +366,38 @@ awsconfd enable 210-customer-a-audit
 unless the shorthand is ambiguous with another fragment prefix, in which case
 `awsconfd` now asks you to be explicit.)
 
+## Using native AWS CLI commands with awsconfd
+
+You don't have to go through awsconfd to change your config. Run any
+native command as you normally would, such as `aws configure sso`,
+`aws configure set`, `aws login` or `granted sso populate`. awsconfd
+captures what it wrote into the fragments at the next build, shell
+prompt (with the [hook](#the-watcher)) or watcher run. The next section
+says where each edit goes.
+
+`add-sso` and `add-profile` use the same native wizards when they can.
+With no value flags, on a terminal, and with AWS CLI 2.34.22 or later on
+`PATH`:
+
+- `awsconfd add-sso` runs `aws configure sso-session`.
+- `awsconfd add-profile [NAME]` runs `aws configure sso [--profile NAME]`.
+  This wizard signs you in through the browser so it can list your
+  accounts and roles. The AWS CLI keeps that sign-in in its own cache, as
+  `aws sso login` does; awsconfd never sees it.
+
+The wizard works on a copy of your built config, so it offers the
+sso-sessions you already have. When it finishes, awsconfd shows which
+fragment each new or changed section will go to and asks before writing
+(`--yes` skips the question). If you cancel the wizard or it fails,
+nothing is changed.
+
+awsconfd's own prompts run instead when you pass `--builtin`, set
+`AWSCONFD_WRITER=builtin`, give any value flag (`--start-url`,
+`--sso-account-id`, `--file`, `--set` and the like), use
+`add-profile --type assume-role|static|process`, or the AWS CLI is
+missing or older than 2.34.22. With no terminal, nothing prompts: the
+command stops with exit code 2 and names the flags to pass.
+
 ## Edits made by the AWS CLI and other tools
 
 `aws configure set`, `aws configure sso`, `aws login` and Granted write to
@@ -392,7 +427,9 @@ captured. Full details: [`docs/drift.md`](docs/drift.md).
   profiles still reference a name in that file; the file itself is entirely
   yours.
 - **AWS CLI installation or `aws sso login`.** Out of scope - use the AWS
-  CLI itself for those.
+  CLI itself for those. `add-profile` may launch `aws configure sso`,
+  which signs in as part of its wizard, but the AWS CLI does that and
+  keeps the token; awsconfd never reads or stores it.
 - **IAM policy, accounts, or Identity Center management.**
 - **Encryption.** Fragments contain no secrets by design; if a
   `credential_process` command embeds one, that's on you (the fragment is

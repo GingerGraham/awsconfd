@@ -6,6 +6,26 @@ All notable changes to awsconfd are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `add-sso` and `add-profile`, run on a terminal with no value flags, now
+  use the AWS CLI's own wizards when AWS CLI 2.34.22 or later is on `PATH`:
+  `aws configure sso-session` and `aws configure sso [--profile NAME]`.
+  The wizard edits a copy of the built config, so it offers your existing
+  sso-sessions. awsconfd then shows which fragment each section goes to,
+  asks, and files it the same way drift capture does. A cancelled or
+  failed wizard changes nothing.
+- `--builtin` on `add-sso` and `add-profile` keeps awsconfd's own prompts.
+  `AWSCONFD_WRITER=builtin` does the same, and so does any value flag.
+  `add-profile --type assume-role|static|process` always uses them.
+
+### Changed
+
+- With no terminal, `add-sso` and `add-profile` now name the flags to
+  pass instead of a general "re-run with explicit flags".
+- A new `[sso-session]` captured from `~/.aws/config` now gets its own
+  profile range in `scheme.conf`, as `add-sso` gives it.
+
 ## [0.5.0] - 2026-12-04
 
 ### Added
