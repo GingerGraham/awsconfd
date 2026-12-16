@@ -20,7 +20,7 @@ jobs:
     # so the catalog doesn't matter.
     permissions:
       contents: read
-    uses: GingerGraham/workbench-core/.github/workflows/module-ci.yml@v2.35.0
+    uses: GingerGraham/workbench-core/.github/workflows/module-ci.yml@v2.37.2
     with:
       module_name: awsconfd
       core_ref: ${{ github.event.inputs.core_ref || '' }}

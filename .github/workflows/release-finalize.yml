@@ -15,6 +15,6 @@ jobs:
       startsWith(github.event.pull_request.head.ref, 'release/v')
     permissions:
       contents: read
-    uses: GingerGraham/workbench-core/.github/workflows/module-release-finalize.yml@v2.35.0
+    uses: GingerGraham/workbench-core/.github/workflows/module-release-finalize.yml@v2.37.2
     secrets:
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
