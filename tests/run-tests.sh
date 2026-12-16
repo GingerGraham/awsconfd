@@ -2460,6 +2460,209 @@ case "$aws_log" in
 esac
 
 # =============================================================================
+section "P4: native AWS CLI wizards"
+# =============================================================================
+# The native wizards only run on a terminal. util-linux `script` gives the
+# command one; where it isn't available (BSD script on macOS) these cases
+# are skipped. Answers for awsconfd's own prompts go on script's stdin.
+
+# with_tty <command> [args...] - runs the command on a pseudo-terminal.
+with_tty() {
+    local cmd="" arg
+    for arg in "$@"; do
+        cmd="${cmd} $(printf '%q' "$arg")"
+    done
+    # A prompt nobody answers would hang the suite; give up after 60s.
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 60 script -qec "$cmd" /dev/null
+    else
+        script -qec "$cmd" /dev/null
+    fi
+}
+
+p4_wizard_file() {
+    # p4_wizard_file <path> <text> - the text the fake wizard appends.
+    printf '%s' "$2" > "$1"
+}
+
+if script -qec true /dev/null >/dev/null 2>&1; then
+    P4_SESSION_TEXT='
+[sso-session corp]
+sso_start_url = https://d-1.awsapps.com/start
+sso_region = eu-west-2
+sso_registration_scopes = sso:account:access
+'
+    P4_PROFILE_TEXT='
+[profile dev]
+sso_session = corp
+sso_account_id = 111122223333
+sso_role_name = Admin
+region = eu-west-2
+output = json
+'
+
+    setup_case "p4_native_add_sso"
+    "$BIN" init -y >/dev/null 2>&1
+    fake_bin="${_case_dir}/bin"
+    make_fake_aws_bin "$fake_bin"
+    p4_wizard_file "${_case_dir}/wizard" "$P4_SESSION_TEXT"
+    out="$(with_tty env FAKE_AWS_LOG="${_case_dir}/aws.log" FAKE_AWS_WIZARD="${_case_dir}/wizard" \
+        AWSCONFD_WRITER=auto PATH="${fake_bin}:${PATH}" "$BIN" add-sso --yes </dev/null 2>&1)"; rc=$?
+    assert_exit "native add-sso exits 0" "0" "$rc"
+    aws_log="$(cat "${_case_dir}/aws.log" 2>/dev/null)"
+    assert_contains "add-sso runs aws configure sso-session" "$aws_log" "aws configure sso-session"
+    assert_contains "the wizard gets the terminal" "$aws_log" "wizard stdin: terminal"
+    case "$aws_log" in
+        *"wizard config: ${AWSCONFD_CONFIG_FILE}"*) fail "the wizard edits a staged copy, not the live config" ;;
+        *"wizard config: "*) pass "the wizard edits a staged copy, not the live config" ;;
+        *) fail "the wizard edits a staged copy, not the live config" "no wizard call logged" ;;
+    esac
+    assert_contains "the captured session lands in the sso-sessions fragment" "$(cat "$CONFIG_D"/010-*.conf 2>/dev/null)" "[sso-session corp]"
+    assert_contains "the new session gets a profile range, as built-in add-sso gives it" "$(cat "$XDG_CONFIG_HOME/awsconfd/scheme.conf")" "= corp"
+    assert_contains "the live config is rebuilt with the session" "$(cat "$AWSCONFD_CONFIG_FILE")" "[sso-session corp]"
+    "$BIN" status --check >/dev/null 2>&1
+    assert_exit "no drift after the native wizard" "0" "$?"
+    assert_true "the wizard never creates a credentials file" "$([[ ! -e "$HOME/.aws/credentials" ]] && echo 0 || echo 1)"
+
+    setup_case "p4_native_add_profile"
+    "$BIN" init -y >/dev/null 2>&1
+    "$BIN" add-sso corp --start-url https://d-1.awsapps.com/start --sso-region eu-west-2 --yes --non-interactive >/dev/null 2>&1
+    fake_bin="${_case_dir}/bin"
+    make_fake_aws_bin "$fake_bin"
+    p4_wizard_file "${_case_dir}/wizard" "$P4_PROFILE_TEXT"
+    out="$(with_tty env FAKE_AWS_LOG="${_case_dir}/aws.log" FAKE_AWS_WIZARD="${_case_dir}/wizard" \
+        FAKE_AWS_WIZARD_SEEN="${_case_dir}/seen" AWSCONFD_WRITER=auto PATH="${fake_bin}:${PATH}" \
+        "$BIN" add-profile dev --yes </dev/null 2>&1)"; rc=$?
+    assert_exit "native add-profile exits 0" "0" "$rc"
+    aws_log="$(cat "${_case_dir}/aws.log" 2>/dev/null)"
+    assert_contains "add-profile NAME runs aws configure sso --profile NAME" "$aws_log" "aws configure sso --profile dev"
+    assert_contains "the wizard sees the existing sso-sessions" "$(cat "${_case_dir}/seen" 2>/dev/null)" "[sso-session corp]"
+    corp_range="$(grep '= corp$' "$XDG_CONFIG_HOME/awsconfd/scheme.conf" | cut -d' ' -f1)"
+    corp_lo="${corp_range%-*}"
+    assert_contains "the profile lands in its session's range" "$(cat "$CONFIG_D/${corp_lo}-dev.conf" 2>/dev/null)" "sso_account_id = 111122223333"
+    assert_contains "the report names the fragment" "$out" "[profile dev] -> ${corp_lo}-dev.conf"
+    assert_contains "the live config is rebuilt with the profile" "$(cat "$AWSCONFD_CONFIG_FILE")" "[profile dev]"
+
+    setup_case "p4_confirm"
+    "$BIN" init -y >/dev/null 2>&1
+    fake_bin="${_case_dir}/bin"
+    make_fake_aws_bin "$fake_bin"
+    p4_wizard_file "${_case_dir}/wizard" "$P4_SESSION_TEXT"
+    before="$(tree_snapshot "$_case_home")"
+    out="$(printf 'n\n' | with_tty env FAKE_AWS_WIZARD="${_case_dir}/wizard" \
+        AWSCONFD_WRITER=auto PATH="${fake_bin}:${PATH}" "$BIN" add-sso 2>&1)"; rc=$?
+    assert_exit "answering no to the capture question exits 0" "0" "$rc"
+    assert_contains "the capture question shows what would be filed" "$out" "[sso-session corp] -> 010-sso.conf"
+    assert_eq "answering no writes nothing" "$before" "$(tree_snapshot "$_case_home")"
+    out="$(printf '\n' | with_tty env FAKE_AWS_WIZARD="${_case_dir}/wizard" \
+        AWSCONFD_WRITER=auto PATH="${fake_bin}:${PATH}" "$BIN" add-sso 2>&1)"; rc=$?
+    assert_exit "the capture question defaults to yes" "0" "$rc"
+    assert_contains "the default answer files the session" "$(cat "$CONFIG_D"/010-*.conf 2>/dev/null)" "[sso-session corp]"
+
+    setup_case "p4_wizard_cancelled"
+    "$BIN" init -y >/dev/null 2>&1
+    fake_bin="${_case_dir}/bin"
+    make_fake_aws_bin "$fake_bin"
+    before="$(tree_snapshot "$_case_home")"
+    out="$(with_tty env FAKE_AWS_WIZARD_EXIT=130 FAKE_AWS_LOG="${_case_dir}/aws.log" \
+        AWSCONFD_WRITER=auto PATH="${fake_bin}:${PATH}" "$BIN" add-sso --yes </dev/null 2>&1)"; rc=$?
+    assert_exit "a cancelled wizard passes on its exit code" "130" "$rc"
+    assert_contains "a cancelled wizard says nothing was changed" "$out" "nothing was changed"
+    assert_eq "a cancelled wizard writes nothing" "$before" "$(tree_snapshot "$_case_home")"
+    case "$out" in
+        *"sso_start_url:"*) fail "a cancelled wizard does not fall back to the built-in prompts" ;;
+        *) pass "a cancelled wizard does not fall back to the built-in prompts" ;;
+    esac
+
+    setup_case "p4_wizard_no_change"
+    "$BIN" init -y >/dev/null 2>&1
+    fake_bin="${_case_dir}/bin"
+    make_fake_aws_bin "$fake_bin"
+    before="$(tree_snapshot "$_case_home")"
+    out="$(with_tty env AWSCONFD_WRITER=auto PATH="${fake_bin}:${PATH}" "$BIN" add-sso --yes </dev/null 2>&1)"; rc=$?
+    assert_exit "a wizard that changes nothing exits 0" "0" "$rc"
+    assert_contains "a wizard that changes nothing says so" "$out" "changed nothing"
+    assert_eq "a wizard that changes nothing writes nothing" "$before" "$(tree_snapshot "$_case_home")"
+
+    # The built-in prompts: --builtin, AWSCONFD_WRITER=builtin, an AWS CLI
+    # that is too old, value flags, and profile types with no native wizard.
+    p4_builtin_sso_answers='corp
+https://d-1.awsapps.com/start
+eu-west-2
+
+'
+    for variant in flag env old; do
+        setup_case "p4_builtin_${variant}"
+        "$BIN" init -y >/dev/null 2>&1
+        fake_bin="${_case_dir}/bin"
+        make_fake_aws_bin "$fake_bin"
+        p4_wizard_file "${_case_dir}/wizard" "$P4_SESSION_TEXT"
+        extra=""; writer=auto; version=2.42.7
+        case "$variant" in
+            flag) extra="--builtin" ;;
+            env) writer=builtin ;;
+            old) version=2.30.0 ;;
+        esac
+        out="$(printf '%s' "$p4_builtin_sso_answers" | with_tty env FAKE_AWS_LOG="${_case_dir}/aws.log" \
+            FAKE_AWS_WIZARD="${_case_dir}/wizard" FAKE_AWS_VERSION="$version" AWSCONFD_WRITER="$writer" \
+            PATH="${fake_bin}:${PATH}" "$BIN" add-sso ${extra:+"$extra"} 2>&1)"; rc=$?
+        assert_exit "built-in prompts (${variant}): add-sso exits 0" "0" "$rc"
+        case "$(cat "${_case_dir}/aws.log" 2>/dev/null)" in
+            *"configure sso"*) fail "built-in prompts (${variant}): no native wizard runs" ;;
+            *) pass "built-in prompts (${variant}): no native wizard runs" ;;
+        esac
+        assert_contains "built-in prompts (${variant}): the session is written" "$(cat "$CONFIG_D"/010-*.conf 2>/dev/null)" "sso_start_url = https://d-1.awsapps.com/start"
+    done
+
+    setup_case "p4_value_flags_builtin"
+    "$BIN" init -y >/dev/null 2>&1
+    fake_bin="${_case_dir}/bin"
+    make_fake_aws_bin "$fake_bin"
+    with_tty env FAKE_AWS_LOG="${_case_dir}/aws.log" AWSCONFD_WRITER=auto PATH="${fake_bin}:${PATH}" \
+        "$BIN" add-sso corp --start-url https://d-1.awsapps.com/start --sso-region eu-west-2 --yes </dev/null >/dev/null 2>&1
+    assert_exit "value flags: add-sso exits 0" "0" "$?"
+    aws_log="$(cat "${_case_dir}/aws.log" 2>/dev/null)"
+    case "$aws_log" in
+        *"configure sso"*) fail "value flags select the built-in path" ;;
+        *) pass "value flags select the built-in path" ;;
+    esac
+    assert_contains "value flags still write through aws configure set" "$aws_log" "aws configure set sso_region eu-west-2 --sso-session corp"
+
+    setup_case "p4_non_sso_type_builtin"
+    "$BIN" init -y >/dev/null 2>&1
+    fake_bin="${_case_dir}/bin"
+    make_fake_aws_bin "$fake_bin"
+    printf '\neu-west-2\njson\n220\n' | with_tty env FAKE_AWS_LOG="${_case_dir}/aws.log" AWSCONFD_WRITER=auto \
+        PATH="${fake_bin}:${PATH}" "$BIN" add-profile r --type static >/dev/null 2>&1
+    assert_exit "--type static on a terminal: add-profile exits 0" "0" "$?"
+    case "$(cat "${_case_dir}/aws.log" 2>/dev/null)" in
+        *"configure sso"*) fail "--type static uses the built-in prompts" ;;
+        *) pass "--type static uses the built-in prompts" ;;
+    esac
+    assert_contains "--type static writes the profile" "$(cat "$CONFIG_D/220-r.conf" 2>/dev/null)" "region = eu-west-2"
+else
+    printf '  [SKIP] native wizard cases (needs util-linux script for a terminal)\n'
+fi
+
+if command -v setsid >/dev/null 2>&1 && setsid -w true 2>/dev/null; then
+    setup_case "p4_no_tty_names_flags"
+    "$BIN" init -y >/dev/null 2>&1
+    fake_bin="${_case_dir}/bin"
+    make_fake_aws_bin "$fake_bin"
+    out="$(FAKE_AWS_LOG="${_case_dir}/aws.log" AWSCONFD_WRITER=auto PATH="${fake_bin}:${PATH}" \
+        setsid -w "$BIN" add-sso </dev/null 2>&1)"; rc=$?
+    assert_exit "no terminal: add-sso exits 2" "2" "$rc"
+    assert_contains "no terminal: add-sso names its flags" "$out" "--start-url URL --sso-region REGION"
+    case "$(cat "${_case_dir}/aws.log" 2>/dev/null)" in
+        *"configure sso"*) fail "no terminal: no native wizard runs" ;;
+        *) pass "no terminal: no native wizard runs" ;;
+    esac
+    out="$(AWSCONFD_WRITER=auto PATH="${fake_bin}:${PATH}" setsid -w "$BIN" add-profile dev </dev/null 2>&1)"; rc=$?
+    assert_exit "no terminal: add-profile exits 2" "2" "$rc"
+    assert_contains "no terminal: add-profile names its flags" "$out" "--sso-account-id ID"
+fi
+
+# =============================================================================
 printf '\n=== Summary ===\n'
 printf '%d passed, %d failed\n' "$PASS" "$FAIL"
 if [[ $FAIL -gt 0 ]]; then

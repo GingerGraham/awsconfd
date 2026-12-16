@@ -44,6 +44,9 @@ ASSUME_YES=0
 STRICT=0
 NO_PROVENANCE=0
 NON_INTERACTIVE=0
+# The flags that replace a command's prompts, named when there is no
+# terminal to prompt on.
+PROMPT_FLAGS_HINT=""
 
 # --- Colour ------------------------------------------------------------
 RED=""; YELLOW=""; GREEN=""; BLUE=""; RESET=""
@@ -203,7 +206,11 @@ _prompt_user() {
             return 0
         fi
         _err "no controlling terminal (/dev/tty) and no default for '${prompt}'"
-        _err "re-run with explicit flags, or use --non-interactive with --yes where a default exists"
+        if [[ -n $PROMPT_FLAGS_HINT ]]; then
+            _err "re-run with flags instead: ${PROG} ${PROMPT_FLAGS_HINT}"
+        else
+            _err "re-run with explicit flags, or use --non-interactive with --yes where a default exists"
+        fi
         return 2
     fi
 
@@ -2175,7 +2182,8 @@ _capture_fragment_name() {
 # Prints the fragment (a basename in AWSCONFD_CONFIG_DIR) that a new
 # section goes to, using the same rules as add-sso, add-profile and apply:
 #   [default]           the defaults fragment
-#   [sso-session x]     the sso-sessions fragment
+#   [sso-session x]     the sso-sessions fragment; in a 3-digit tree the
+#                       session also gets a profile range, as add-sso does
 #   [profile x] with sso_session = s, in a 3-digit tree
 #                       the next free prefix in the range owned by s
 #   anything else       the captured fragment (950-captured.conf)
@@ -2191,6 +2199,10 @@ _capture_target() {
             return 0
             ;;
         sso-session)
+            # Give a new session its own profile range, as add-sso does.
+            if _current_tree_uses_modern_layout; then
+                _ensure_profile_range_for_label "$section_name" >/dev/null 2>&1 || true
+            fi
             _capture_fragment_for_label "sso-sessions" "010-sso.conf"
             return 0
             ;;
@@ -2219,9 +2231,10 @@ _capture_target() {
     return 0
 }
 
-# _capture_run <new-build>
+# _capture_run <new-build> [<last-build> <live>]
 # Captures the drift between last-build.conf and the live file into the
-# fragments. <new-build> is a fresh build of the current fragments.
+# fragments. A native wizard (P4) passes its own before and after files
+# instead. <new-build> is a fresh build of the current fragments.
 # Works on a staged copy of config.d and scheme.conf; validates the staged
 # copy; then copies back only the files that changed. Under --dry-run
 # nothing is copied back.
@@ -2230,6 +2243,8 @@ _capture_target() {
 # removal or conflict blocks it, 3 when the result fails validation.
 _capture_run() {
     local new_build="$1"
+    local last_build="${2:-$(_build_snapshot_file)}"
+    local live="${3:-$AWSCONFD_CONFIG_FILE}"
     CAPTURE_REPORT=()
     CAPTURE_COUNT=0
 
@@ -2237,7 +2252,7 @@ _capture_run() {
     work="$(mktemp -d "${TMPDIR:-/tmp}/.awsconfd-capture.XXXXXX")"
     local stage="${work}/config.d"
     mkdir -p "$stage" "${work}/plan.d"
-    _capture_plan "$(_build_snapshot_file)" "$AWSCONFD_CONFIG_FILE" "$new_build" "${work}/plan.d"
+    _capture_plan "$last_build" "$live" "$new_build" "${work}/plan.d"
 
     local op section header key body
 
@@ -4117,6 +4132,119 @@ cmd_disable() {
 
 readonly SSO_SESSION_CANON="sso_start_url sso_region sso_registration_scopes"
 
+# =============================================================================
+# Native AWS CLI wizards (P4)
+# =============================================================================
+# On a terminal, with a new enough AWS CLI, add-sso runs
+# `aws configure sso-session` and add-profile runs `aws configure sso`.
+# The wizard edits a staged copy of the built config, so it sees every
+# existing sso-session, and the capture engine then files its changes into
+# fragments. Without the CLI, or with --builtin, AWSCONFD_WRITER=builtin,
+# value flags or no terminal, awsconfd's own prompts run.
+
+# _native_wizard_wanted <builtin-flag> <value-flags>
+# True when the native wizard should run. _writer_resolve must have run.
+_native_wizard_wanted() {
+    local builtin_flag="$1" value_flags="$2"
+    if [[ $builtin_flag -eq 1 ]]; then
+        _verbose "wizard: built-in prompts (--builtin)"
+        return 1
+    fi
+    if [[ $value_flags -eq 1 ]]; then
+        _verbose "wizard: built-in path (values given as flags)"
+        return 1
+    fi
+    if [[ $NON_INTERACTIVE -eq 1 ]]; then
+        return 1
+    fi
+    if ! _have_tty; then
+        return 1
+    fi
+    if [[ $WRITER_RESOLVED != "aws" ]]; then
+        _verbose "wizard: built-in prompts (writer is ${WRITER_RESOLVED})"
+        return 1
+    fi
+    return 0
+}
+
+# _native_wizard <aws arguments...>
+# Runs an AWS CLI wizard against a staged copy of the built config, shows
+# what capture would file where, asks, then captures and rebuilds.
+# Returns the wizard's exit code when it fails, EXIT_DRIFT when the result
+# would remove or conflict, 3 when it fails validation, 0 otherwise
+# (including "the wizard changed nothing" and "no" at the question).
+_native_wizard() {
+    local work rc=0
+    work="$(mktemp -d "${TMPDIR:-/tmp}/.awsconfd-wizard.XXXXXX")"
+    local staged="${work}/config" before="${work}/before" credentials="${work}/credentials"
+    _render_build "$staged"
+    chmod 0600 "$staged"
+    cp -p "$staged" "$before"
+    : > "$credentials"
+    chmod 0600 "$credentials"
+
+    _info "running 'aws $*'; ${PROG} files what it writes into $(_display_path "$AWSCONFD_CONFIG_DIR")"
+    _info "(use --builtin for ${PROG}'s own prompts)"
+    (
+        unset AWS_PROFILE AWS_DEFAULT_PROFILE
+        AWS_CONFIG_FILE="$staged" AWS_SHARED_CREDENTIALS_FILE="$credentials" aws "$@" </dev/tty
+    ) || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        rm -rf "$work"
+        _err "'aws $*' exited ${rc}; nothing was changed"
+        return $rc
+    fi
+    if [[ -s $credentials ]]; then
+        rm -rf "$work"
+        _err "'aws $*' wrote to the credentials file; nothing was changed"
+        return 1
+    fi
+    if cmp -s "$before" "$staged"; then
+        rm -rf "$work"
+        _info "the wizard changed nothing; nothing was changed"
+        return 0
+    fi
+
+    # Preview: what goes where.
+    local saved_dry_run=$DRY_RUN
+    DRY_RUN=1
+    _capture_run "$before" "$before" "$staged" || rc=$?
+    DRY_RUN=$saved_dry_run
+    if [[ $rc -eq $EXIT_DRIFT ]]; then
+        _err "the wizard removed or changed settings in a way ${PROG} won't file without a decision:"
+        _capture_print_report
+        _err "nothing was changed"
+        rm -rf "$work"
+        return $EXIT_DRIFT
+    fi
+    if [[ $rc -ne 0 ]]; then
+        rm -rf "$work"
+        return $rc
+    fi
+    if [[ $CAPTURE_COUNT -eq 0 ]]; then
+        _warn "the wizard's changes have nothing to file (comments, whitespace or credentials):"
+        _capture_print_report
+        rm -rf "$work"
+        return 0
+    fi
+    _info "${PROG} will file the wizard's changes like this:"
+    _capture_print_report
+    if ! _confirm "write these to the fragments?" 1; then
+        rm -rf "$work"
+        _info "nothing was changed"
+        return 0
+    fi
+
+    _capture_run "$before" "$before" "$staged" || rc=$?
+    rm -rf "$work"
+    if [[ $rc -ne 0 ]]; then
+        return $rc
+    fi
+    _success "filed the wizard's changes into $(_display_path "$AWSCONFD_CONFIG_DIR")"
+    cmd_build
+    return $?
+}
+
 _target_fragment_for_label() {
     # Resolve the fragment that owns a scheme label: if the range holds
     # exactly one existing fragment, use it; none -> "<lo>-<label>.conf";
@@ -4173,6 +4301,7 @@ _target_fragment_for_label() {
 
 cmd_add_sso() {
     local name="" start_url="" sso_region="" scopes="sso:account:access" file=""
+    local builtin_flag=0 value_flags=0
     local -a set_keys=() set_vals=()
     SET_KEYS=(); SET_VALS=()
     while [[ $# -gt 0 ]]; do
@@ -4180,12 +4309,14 @@ cmd_add_sso() {
             --set)
                 [[ $# -ge 2 ]] || { _err "add-sso: --set needs key=value"; return 2; }
                 _parse_set_option "$2" || return 2
+                value_flags=1
                 shift 2
                 ;;
-            --start-url) start_url="$2"; shift 2 ;;
-            --sso-region) sso_region="$2"; shift 2 ;;
-            --scopes) scopes="$2"; shift 2 ;;
-            --file) file="$2"; shift 2 ;;
+            --start-url) start_url="$2"; value_flags=1; shift 2 ;;
+            --sso-region) sso_region="$2"; value_flags=1; shift 2 ;;
+            --scopes) scopes="$2"; value_flags=1; shift 2 ;;
+            --file) file="$2"; value_flags=1; shift 2 ;;
+            --builtin) builtin_flag=1; shift ;;
             --non-interactive) NON_INTERACTIVE=1; shift ;;
             -y|--yes) ASSUME_YES=1; shift ;;
             -*) _err "add-sso: unknown option $1"; return 2 ;;
@@ -4202,6 +4333,15 @@ cmd_add_sso() {
     _writer_resolve || return $?
     _scheme_load || true
 
+    if _native_wizard_wanted "$builtin_flag" "$value_flags"; then
+        if [[ -n $name ]]; then
+            _info "the wizard asks for the session name: enter '${name}'"
+        fi
+        _native_wizard configure sso-session
+        return $?
+    fi
+
+    PROMPT_FLAGS_HINT="add-sso NAME --start-url URL --sso-region REGION"
     if [[ -z $name ]]; then
         name="$(_prompt_user "sso-session name" "")" || return $?
     fi
@@ -4385,6 +4525,7 @@ cmd_add_profile() {
     local sso_session="" sso_account_id="" sso_role_name=""
     local role_arn="" source_profile="" credential_source="" mfa_serial="" external_id="" duration_seconds=""
     local credential_process="" region="" output=""
+    local builtin_flag=0 value_flags=0
     local -a set_keys=() set_vals=()
     SET_KEYS=(); SET_VALS=()
 
@@ -4393,23 +4534,25 @@ cmd_add_profile() {
             --set)
                 [[ $# -ge 2 ]] || { _err "add-profile: --set needs key=value"; return 2; }
                 _parse_set_option "$2" || return 2
+                value_flags=1
                 shift 2
                 ;;
             --type) type="$2"; shift 2 ;;
-            --file) file_opt="$2"; shift 2 ;;
-            --label) label_opt="$2"; shift 2 ;;
-            --sso-session) sso_session="$2"; shift 2 ;;
-            --sso-account-id) sso_account_id="$2"; shift 2 ;;
-            --sso-role-name) sso_role_name="$2"; shift 2 ;;
-            --role-arn) role_arn="$2"; shift 2 ;;
-            --source-profile) source_profile="$2"; shift 2 ;;
-            --credential-source) credential_source="$2"; shift 2 ;;
-            --mfa-serial) mfa_serial="$2"; shift 2 ;;
-            --external-id) external_id="$2"; shift 2 ;;
-            --duration-seconds) duration_seconds="$2"; shift 2 ;;
-            --credential-process) credential_process="$2"; shift 2 ;;
-            --region) region="$2"; shift 2 ;;
-            --output) output="$2"; shift 2 ;;
+            --file) file_opt="$2"; value_flags=1; shift 2 ;;
+            --label) label_opt="$2"; value_flags=1; shift 2 ;;
+            --sso-session) sso_session="$2"; value_flags=1; shift 2 ;;
+            --sso-account-id) sso_account_id="$2"; value_flags=1; shift 2 ;;
+            --sso-role-name) sso_role_name="$2"; value_flags=1; shift 2 ;;
+            --role-arn) role_arn="$2"; value_flags=1; shift 2 ;;
+            --source-profile) source_profile="$2"; value_flags=1; shift 2 ;;
+            --credential-source) credential_source="$2"; value_flags=1; shift 2 ;;
+            --mfa-serial) mfa_serial="$2"; value_flags=1; shift 2 ;;
+            --external-id) external_id="$2"; value_flags=1; shift 2 ;;
+            --duration-seconds) duration_seconds="$2"; value_flags=1; shift 2 ;;
+            --credential-process) credential_process="$2"; value_flags=1; shift 2 ;;
+            --region) region="$2"; value_flags=1; shift 2 ;;
+            --output) output="$2"; value_flags=1; shift 2 ;;
+            --builtin) builtin_flag=1; shift ;;
             --non-interactive) NON_INTERACTIVE=1; shift ;;
             -y|--yes) ASSUME_YES=1; shift ;;
             -*) _err "add-profile: unknown option $1"; return 2 ;;
@@ -4426,15 +4569,31 @@ cmd_add_profile() {
     _writer_resolve || return $?
     _scheme_load || true
 
-    if [[ -z $name ]]; then
-        name="$(_prompt_user "profile name" "")" || return $?
-    fi
-    [[ -z $name ]] && { _err "add-profile: a profile name is required"; return 2; }
-
     case "$type" in
         sso|assume-role|static|process) ;;
         *) _err "add-profile: --type must be one of sso|assume-role|static|process"; return 2 ;;
     esac
+
+    # Only SSO profiles have a native wizard that writes to config alone.
+    if [[ $type == "sso" ]] && _native_wizard_wanted "$builtin_flag" "$value_flags"; then
+        if [[ -n $name ]]; then
+            _native_wizard configure sso --profile "$name"
+        else
+            _native_wizard configure sso
+        fi
+        return $?
+    fi
+
+    case "$type" in
+        sso) PROMPT_FLAGS_HINT="add-profile NAME --sso-session SESSION --sso-account-id ID --sso-role-name ROLE --region REGION" ;;
+        assume-role) PROMPT_FLAGS_HINT="add-profile NAME --type assume-role --role-arn ARN --source-profile PROFILE --region REGION" ;;
+        static) PROMPT_FLAGS_HINT="add-profile NAME --type static --region REGION --file FILE" ;;
+        process) PROMPT_FLAGS_HINT="add-profile NAME --type process --credential-process COMMAND --region REGION" ;;
+    esac
+    if [[ -z $name ]]; then
+        name="$(_prompt_user "profile name" "")" || return $?
+    fi
+    [[ -z $name ]] && { _err "add-profile: a profile name is required"; return 2; }
 
     RENDER_KEYS=()
     RENDER_VALS=()
@@ -5659,6 +5818,11 @@ COMMANDS
                           both take --set KEY=VALUE (repeatable) for any
                           other setting, e.g. --set credential_cache=...
                           or --set s3.max_concurrent_requests=20
+                          With no value flags, on a terminal and with AWS
+                          CLI ${AWS_SET_MIN_VERSION} or later, they run 'aws configure
+                          sso-session' / 'aws configure sso' and file the
+                          result into fragments. --builtin uses ${PROG}'s
+                          own prompts instead
     apply --spec FILE|-   Create fragments from a spec file, then build
                           add --force-modern-layout to modernize legacy
                           explicit 2-digit layout entries in place
@@ -5706,7 +5870,9 @@ ENVIRONMENT
                           auto (default) uses 'aws configure set' when AWS
                           CLI ${AWS_SET_MIN_VERSION} or later is on PATH, and the
                           built-in writer otherwise; aws or builtin forces
-                          one. Both produce the same fragments.
+                          one. Both produce the same fragments. builtin
+                          also makes add-sso and add-profile use ${PROG}'s
+                          own prompts rather than the AWS CLI wizards.
 
 FILES
     ~/.aws/config                     Generated. Do not edit.

@@ -90,7 +90,7 @@ New sections are placed by the same rules as `add-sso`, `add-profile` and
 | Section | Fragment |
 |---|---|
 | `[default]` | The `defaults` fragment (`000-defaults.conf`) |
-| `[sso-session x]` | The `sso-sessions` fragment (`010-sso.conf`) |
+| `[sso-session x]` | The `sso-sessions` fragment (`010-sso.conf`). In a 3-digit tree, `x` also gets a profile range in `scheme.conf` if it doesn't have one |
 | `[profile x]` with `sso_session = s`, in a 3-digit tree | A new fragment at the next free prefix in the range owned by `s`. The range is added to `scheme.conf` if `s` doesn't have one yet |
 | Anything else | `950-captured.conf` |
 
@@ -209,6 +209,15 @@ live file can't be told apart from fragment changes. On that first build:
 - If it matches, the snapshot is saved with a one-time notice.
 
 Detection and capture work from the next build on.
+
+## The wizards in add-sso and add-profile
+
+`add-sso` and `add-profile` can run `aws configure sso-session` and
+`aws configure sso` for you (see the README section "Using native AWS
+CLI commands with awsconfd"). They use this same capture engine, but on a
+staged copy of the built config rather than on `~/.aws/config`, so the
+live file is never drifted by them. awsconfd shows where each section
+will go and asks before it writes the fragments.
 
 ## Backups and uninstall
 
