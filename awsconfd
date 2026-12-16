@@ -2552,11 +2552,13 @@ cmd_build() {
             --strict) STRICT=1; shift ;;
             --force) force=1; shift ;;
             --hook) hook_mode=1; shift ;;
+            --no-aws-check) AWS_CHECK_SKIP=1; shift ;;
             *) _err "build: unknown option $1"; return 2 ;;
         esac
     done
 
     _require_scheme_if_strict || return 2
+    _aws_check_setting_valid || return 2
 
     if [[ ! -d $AWSCONFD_CONFIG_DIR ]]; then
         _err "config.d not found: $AWSCONFD_CONFIG_DIR"
@@ -2651,6 +2653,12 @@ cmd_build() {
                 _info "dry-run: build would back up $(_display_path "$AWSCONFD_CONFIG_FILE") and rebuild it as below"
                 ;;
         esac
+        if ! _aws_check_build "$tmp" 0; then
+            _err "dry-run: build would stop here (exit 3); nothing was written"
+            rm -f "$tmp"
+            trap - EXIT INT TERM
+            return 3
+        fi
         cat "$tmp"
         rm -f "$tmp"
         trap - EXIT INT TERM
@@ -2724,6 +2732,18 @@ cmd_build() {
         return 0
     fi
 
+    # Step: the AWS CLI reads the staged copy before it is installed (plan
+    # P5). Skipped when the CLI is absent.
+    if ! _aws_check_build "$tmp" "$hook_mode"; then
+        rm -f "$tmp"
+        trap - EXIT INT TERM
+        if [[ $hook_mode -eq 0 ]]; then
+            _err "build: output file not modified (to skip this check: ${PROG} build --no-aws-check, or AWSCONFD_AWS_CHECK=off)"
+        fi
+        return 3
+    fi
+    rm -f "$(_aws_check_rejected_file)"
+
     # Back up a hand-written config exactly once, only the first time we're
     # about to overwrite a file that doesn't carry our banner (A3.1). A file
     # that already carries the banner is our own prior output - no backup
@@ -2744,11 +2764,6 @@ cmd_build() {
     _touch_last_build_marker
 
     _success "config built: $(_display_path "$AWSCONFD_CONFIG_FILE")"
-
-    # Post-check (§9.4): non-fatal parser-disagreement canary.
-    if command -v aws >/dev/null 2>&1; then
-        _post_check_against_aws_cli || true
-    fi
     return 0
 }
 
@@ -2831,30 +2846,199 @@ cmd_capture() {
     return $rc
 }
 
-_post_check_against_aws_cli() {
-    local aws_profiles ours
-    aws_profiles="$(aws configure list-profiles 2>/dev/null | LC_ALL=C sort)" || return 0
-    ours="$(
+# =============================================================================
+# AWS CLI CHECK (plan P5)
+# =============================================================================
+# Before build installs a new config, the AWS CLI reads the staged copy with
+# `aws configure list-profiles`. If the CLI can't parse it, or lists a
+# different set of profiles than ${PROG} parsed from the fragments, the build
+# stops and the installed file is left as it was.
+#
+# The AWS CLI is optional: with no `aws` on PATH, or AWS CLI v1, the check is
+# skipped. `build --no-aws-check` or AWSCONFD_AWS_CHECK=off turn it off.
+#
+# The CLI gets an empty credentials file, so only the generated config is
+# checked; the shared credentials file isn't ${PROG}'s output.
+
+# Set by `build --no-aws-check`.
+AWS_CHECK_SKIP=0
+
+# Holds the checksum of the last staged config the CLI rejected during a
+# shell-hook build, so the hook warns once rather than at every prompt.
+_aws_check_rejected_file() { printf '%s/.aws-check-rejected\n' "$AWSCONFD_STATE_DIR"; }
+
+# _aws_check_setting_valid - 0 when AWSCONFD_AWS_CHECK is unset, auto or off.
+_aws_check_setting_valid() {
+    case "${AWSCONFD_AWS_CHECK:-auto}" in
+        auto|off) return 0 ;;
+    esac
+    _err "AWSCONFD_AWS_CHECK must be auto or off (got '${AWSCONFD_AWS_CHECK}')"
+    return 1
+}
+
+# _aws_check_wanted - 0 when the check should run, 1 when it is skipped.
+_aws_check_wanted() {
+    if [[ ${AWSCONFD_AWS_CHECK:-auto} == "off" ]]; then
+        _verbose "aws check: skipped (AWSCONFD_AWS_CHECK=off)"
+        return 1
+    fi
+    if [[ $AWS_CHECK_SKIP -eq 1 ]]; then
+        _verbose "aws check: skipped (--no-aws-check)"
+        return 1
+    fi
+    if ! command -v aws >/dev/null 2>&1; then
+        _verbose "aws check: skipped (the AWS CLI is not on PATH)"
+        return 1
+    fi
+    local version
+    if ! version="$(_aws_cli_version)"; then
+        _verbose "aws check: skipped ('aws --version' did not report a version)"
+        return 1
+    fi
+    if ! _version_at_least "$version" "2"; then
+        _verbose "aws check: skipped (AWS CLI ${version} is version 1)"
+        return 1
+    fi
+    _verbose "aws check: using AWS CLI ${version}"
+    return 0
+}
+
+# _cli_profile_name <name> - <name> as the AWS CLI reads it from a
+# [profile <name>] header. The CLI splits the header into shell-style words
+# and keeps the profile only when there are exactly two, so
+# [profile 'my prof'] is "my prof". A name that isn't one word is printed
+# unchanged: the CLI ignores that section, and the check reports it.
+_cli_profile_name() {
+    local text="$1" char quote="" word="" in_word=0 words=0 i=0
+    while [[ $i -lt ${#text} ]]; do
+        char="${text:$i:1}"
+        if [[ -n $quote ]]; then
+            if [[ $char == "$quote" ]]; then
+                quote=""
+            else
+                word="${word}${char}"
+            fi
+        elif [[ $char == "'" || $char == '"' ]]; then
+            quote="$char"
+            in_word=1
+        elif [[ $char == [[:space:]] ]]; then
+            if [[ $in_word -eq 1 ]]; then
+                words=$((words + 1))
+                in_word=0
+            fi
+        else
+            word="${word}${char}"
+            in_word=1
+        fi
+        i=$((i + 1))
+    done
+    if [[ $in_word -eq 1 ]]; then
+        words=$((words + 1))
+    fi
+    if [[ $words -eq 1 && -z $quote ]]; then
+        printf '%s\n' "$word"
+    else
+        printf '%s\n' "$text"
+    fi
+    return 0
+}
+
+# _fragment_profile_names - the profile names ${PROG} parses from config.d,
+# as the AWS CLI would name them, sorted, one per line. [default] counts as
+# the profile "default".
+_fragment_profile_names() {
+    (
         _run_validation quiet_collect_only 2>/dev/null
         local i=0
         while [[ $i -lt ${#_ALL_S_TYPE[@]} ]]; do
             if [[ "${_ALL_S_TYPE[$i]}" == "profile" ]]; then
-                printf '%s\n' "${_ALL_S_NAME[$i]}"
+                _cli_profile_name "${_ALL_S_NAME[$i]}"
             elif [[ "${_ALL_S_TYPE[$i]}" == "default" ]]; then
                 printf 'default\n'
             fi
             i=$((i + 1))
         done
-        _credentials_profile_names 2>/dev/null || true
-    )"
-    ours="$(printf '%s\n' "$ours" | sed '/^$/d' | LC_ALL=C sort -u
-    )"
-    if [[ "$aws_profiles" != "$ours" ]]; then
-        _warn "profile set parsed by ${PROG} differs from 'aws configure list-profiles' - possible parser bug:"
-        _warn "  aws cli sees: $(printf '%s' "$aws_profiles" | tr '\n' ' ')"
-        _warn "  ${PROG} sees: $(printf '%s' "$ours" | tr '\n' ' ')"
-    fi
+    ) | sed '/^$/d' | LC_ALL=C sort -u
     return 0
+}
+
+# _aws_check <staged-config> - 0 when the AWS CLI reads <staged-config> and
+# lists the same profiles as the fragments. 3 otherwise, with the reason
+# printed.
+_aws_check() {
+    local staged="$1"
+    local work rc=0 cli_profiles cli_errors
+    work="$(mktemp -d "${TMPDIR:-/tmp}/.awsconfd-aws-check.XXXXXX")"
+    : > "${work}/credentials"
+    chmod 0600 "${work}/credentials"
+    cli_profiles="$(
+        unset AWS_PROFILE AWS_DEFAULT_PROFILE
+        AWS_CONFIG_FILE="$staged" AWS_SHARED_CREDENTIALS_FILE="${work}/credentials" \
+            aws configure list-profiles 2>"${work}/errors" </dev/null
+    )" || rc=$?
+    cli_errors="$(cat "${work}/errors")"
+    rm -rf "$work"
+
+    local line
+    if [[ $rc -ne 0 ]]; then
+        _err "the AWS CLI could not read the new config ('aws configure list-profiles' exit ${rc})"
+        while IFS= read -r line; do
+            if [[ -n $line ]]; then
+                _err "  aws: ${line}"
+            fi
+        done <<< "$cli_errors"
+        return 3
+    fi
+
+    local ours theirs
+    ours="$(_fragment_profile_names)"
+    theirs="$(printf '%s\n' "$cli_profiles" | sed '/^$/d' | LC_ALL=C sort -u)"
+    if [[ "$ours" == "$theirs" ]]; then
+        _verbose "aws check: the AWS CLI lists the same profiles"
+        return 0
+    fi
+
+    _err "the AWS CLI reads a different set of profiles from the new config than ${PROG} does"
+    local name
+    while IFS= read -r name; do
+        if [[ -n $name ]]; then
+            _err "  only ${PROG} sees profile \"${name}\""
+        fi
+    done < <(comm -23 <(printf '%s\n' "$ours") <(printf '%s\n' "$theirs"))
+    while IFS= read -r name; do
+        if [[ -n $name ]]; then
+            _err "  only the AWS CLI sees profile \"${name}\""
+        fi
+    done < <(comm -13 <(printf '%s\n' "$ours") <(printf '%s\n' "$theirs"))
+    _err "  the AWS CLI can't use a profile only ${PROG} sees; if the names look right, this is most likely a bug in ${PROG}'s parser, please report it"
+    return 3
+}
+
+# _aws_check_build <staged-config> <hook-mode> - runs the check for build.
+# Returns 0 to go on and 3 to stop. In hook mode the details are replaced
+# by one warning per rejected config.
+_aws_check_build() {
+    local staged="$1" hook_mode="$2"
+    _aws_check_wanted || return 0
+
+    if [[ $hook_mode -eq 0 ]]; then
+        _aws_check "$staged"
+        return $?
+    fi
+
+    local rejected current
+    rejected="$(_aws_check_rejected_file)"
+    current="$(cksum < "$staged")"
+    if [[ -f $rejected ]] && [[ "$(cat "$rejected")" == "$current" ]]; then
+        return 3
+    fi
+    if _aws_check "$staged" 2>/dev/null; then
+        return 0
+    fi
+    mkdir -p "$AWSCONFD_STATE_DIR"
+    printf '%s\n' "$current" > "$rejected"
+    _warn "the AWS CLI rejected the rebuilt config, so $(_display_path "$AWSCONFD_CONFIG_FILE") was not rebuilt; run '${PROG} build' for details"
+    return 3
 }
 
 # =============================================================================
@@ -2864,8 +3048,8 @@ _post_check_against_aws_cli() {
 #   mode = "full"                run blocking + advisory rules, print all
 #   mode = "blocking"             run blocking rules only, print those
 #   mode = "quiet_collect_only"   run nothing but section/key collection,
-#                                  print nothing (used by the post-build
-#                                  aws-cli cross-check)
+#                                  print nothing (used by the AWS CLI
+#                                  check in build)
 # Side effects: sets _V_ERRORS, _V_WARNINGS. Also leaves the collected
 # section table in _ALL_S_TYPE[] / _ALL_S_NAME[] / _ALL_S_FILE[] /
 # _ALL_S_LINE[] for callers that want it (e.g. the post-build check).
@@ -3088,6 +3272,26 @@ _run_validation() {
                 local pname="${S_NAME[$i]}"
                 if ! _vh_profile_has_key "$pname" "region" && [[ -z $default_region ]]; then
                     _warn "W3: no region resolvable for profile '${pname}' (not in the profile or [default]; env vars may still supply it)"
+                    _V_WARNINGS=$((_V_WARNINGS + 1))
+                fi
+            fi
+            i=$((i + 1))
+        done
+
+        # --- W8: login_session combined with another way to sign in ---
+        # `aws login` writes login_session. AWS doesn't document which
+        # setting wins when a profile also has one of these, so warn only.
+        i=0
+        while [[ $i -lt $n_keys ]]; do
+            if [[ "${K_TYPE[$i]}" == "profile" && "${K_KEY[$i]}" == "login_session" && -n "${K_VAL[$i]}" ]]; then
+                local login_profile="${K_NAME[$i]}" other_key others=""
+                for other_key in sso_session role_arn credential_process; do
+                    if _vh_profile_has_key "$login_profile" "$other_key"; then
+                        others="${others:+${others}, }${other_key}"
+                    fi
+                done
+                if [[ -n $others ]]; then
+                    _warn "W8: $(basename "${K_FILE[$i]}") line ${K_LINE[$i]}: profile '${login_profile}' has login_session and also ${others}; AWS doesn't document which one the CLI uses"
                     _V_WARNINGS=$((_V_WARNINGS + 1))
                 fi
             fi
@@ -5832,7 +6036,11 @@ COMMANDS
                           made to ~/.aws/config outside ${PROG} are first
                           captured into fragments (drift = capture in
                           scheme.conf); removals and conflicts stop it
-                          (exit 5). --force backs the file up and rebuilds
+                          (exit 5). --force backs the file up and rebuilds.
+                          When AWS CLI v2 is on PATH, it must read the new
+                          file and list the same profiles before the file
+                          is installed (exit 3 if not); --no-aws-check
+                          skips this
     capture               Copy edits made outside ${PROG} into fragments,
                           then build. --accept-removals applies removed
                           keys and sections; --prefer live|fragments
@@ -5873,6 +6081,10 @@ ENVIRONMENT
                           one. Both produce the same fragments. builtin
                           also makes add-sso and add-profile use ${PROG}'s
                           own prompts rather than the AWS CLI wizards.
+    AWSCONFD_AWS_CHECK    auto (default) or off. auto has build ask AWS CLI
+                          v2, when it is on PATH, to read each new config
+                          before installing it; off skips that check, as
+                          build --no-aws-check does.
 
 FILES
     ~/.aws/config                     Generated. Do not edit.

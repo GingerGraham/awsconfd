@@ -423,7 +423,8 @@ captured. Full details: [`docs/drift.md`](docs/drift.md).
 - **Credentials.** Never writes, imports, or backs up
   `~/.aws/credentials`, and never prompts for an access key or secret key.
   It may read that file, narrowly, to resolve `source_profile` names and to
-  compare profile sets with `aws configure list-profiles`. Static-credential
+  list the profile names in it (`list profiles --with-credentials-file`).
+  Static-credential
   profiles still reference a name in that file; the file itself is entirely
   yours.
 - **AWS CLI installation or `aws sso login`.** Out of scope - use the AWS
@@ -452,10 +453,20 @@ rm ~/.local/bin/awsconfd       # awsconfd uninstall prints this; doesn't run it 
 trigger on. Manual rebuild always works: `awsconfd build`.
 
 **`awsconfd list profiles` and `aws configure list-profiles` disagree:**
-run `awsconfd status --check` - if it reports stale, `awsconfd build` and
-recheck. If they still disagree after a fresh build, that's almost
-certainly a bug in this tool's parser, not your config - `build` prints a
-loud (non-fatal) warning exactly for this case when `aws` is on `PATH`.
+run `awsconfd status --check` - if it reports stale, run `awsconfd build`
+and check again. When AWS CLI v2 is on `PATH`, `build` has the CLI read
+each new config before installing it, so a fresh build can't leave the two
+disagreeing: see the next entry.
+
+**A build stops with exit code 3 and "the AWS CLI could not read the new
+config" or "reads a different set of profiles":** the AWS CLI checked the
+config `build` was about to install and disagreed with it, so
+`~/.aws/config` was left as it was. A different profile set is almost
+certainly a bug in awsconfd's parser; please report it with the message.
+To build anyway, run `awsconfd build --no-aws-check`, or set
+`AWSCONFD_AWS_CHECK=off` for the watcher and the shell hook. The shell
+hook prints one line for each rejected config, not a warning at every
+prompt. See [`docs/validation.md`](docs/validation.md).
 
 **`awsconfd list profiles --with-credentials-file` shows duplicate names:**
 expected when the same profile exists in both config.d and

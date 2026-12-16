@@ -35,6 +35,9 @@ setup_case() {
     # CI runners often have a real AWS CLI on PATH. Tests use the built-in
     # writer unless they put tests/fake-aws on PATH and ask for another.
     export AWSCONFD_WRITER=builtin
+    # Likewise, build's AWS CLI check (plan P5) is off unless a test puts
+    # tests/fake-aws on PATH and turns it on.
+    export AWSCONFD_AWS_CHECK=off
     # Tests intentionally leave AWSCONFD_CONFIG_DIR unset so the binary
     # derives it itself (exercising A6.2's re-derivation). CONFIG_D below
     # is the test script's OWN local knowledge of where that will land,
@@ -2661,6 +2664,190 @@ if command -v setsid >/dev/null 2>&1 && setsid -w true 2>/dev/null; then
     assert_exit "no terminal: add-profile exits 2" "2" "$rc"
     assert_contains "no terminal: add-profile names its flags" "$out" "--sso-account-id ID"
 fi
+
+# =============================================================================
+section "P5: the AWS CLI reads the built config before it is installed"
+# =============================================================================
+
+# p5_setup <case> - init, one profile, a first build (check off), and a fake
+# AWS CLI in ${_case_dir}/bin.
+p5_setup() {
+    setup_case "$1"
+    "$BIN" init -y >/dev/null 2>&1
+    printf '[profile dev]\nregion = eu-west-2\n' > "$CONFIG_D/200-dev.conf"
+    chmod 0600 "$CONFIG_D/200-dev.conf"
+    "$BIN" build >/dev/null 2>&1
+    fake_bin="${_case_dir}/bin"
+    make_fake_aws_bin "$fake_bin"
+}
+
+p5_setup "p5_check_passes"
+# The AWS CLI writes a name with a space as [profile 'my prof'] and reads
+# it back as "my prof"; the check must name it the same way.
+printf "[profile ops]\nregion = eu-west-1\n\n[profile 'my prof']\nregion = eu-west-1\n" > "$CONFIG_D/210-ops.conf"
+out="$(AWSCONFD_AWS_CHECK=auto FAKE_AWS_LOG="${_case_dir}/aws.log" PATH="${fake_bin}:${PATH}" \
+    "$BIN" --verbose build 2>&1)"; rc=$?
+assert_exit "check passes: build exits 0" "0" "$rc"
+assert_contains "check passes: the new profile is installed" "$(cat "$AWSCONFD_CONFIG_FILE")" "[profile ops]"
+assert_contains "check passes: build ran aws configure list-profiles" "$(cat "${_case_dir}/aws.log" 2>/dev/null)" "aws configure list-profiles"
+assert_contains "check passes: --verbose says the profile sets match" "$out" "aws check: the AWS CLI lists the same profiles"
+
+p5_setup "p5_parse_failure_stops_build"
+before="$(cat "$AWSCONFD_CONFIG_FILE")"
+# The same key twice in one section: awsconfd's rules allow it, the AWS
+# CLI's parser does not.
+printf '[profile ops]\nregion = eu-west-1\nregion = eu-west-2\n' > "$CONFIG_D/210-ops.conf"
+out="$(AWSCONFD_AWS_CHECK=auto PATH="${fake_bin}:${PATH}" "$BIN" build 2>&1)"; rc=$?
+assert_exit "parser failure: build exits 3" "3" "$rc"
+assert_contains "parser failure: says the AWS CLI could not read it" "$out" "the AWS CLI could not read the new config"
+assert_contains "parser failure: shows the AWS CLI's message" "$out" "aws: aws: [ERROR]: Unable to parse config file"
+assert_contains "parser failure: names the way to skip the check" "$out" "--no-aws-check"
+assert_eq "parser failure: the installed config is unchanged" "$before" "$(cat "$AWSCONFD_CONFIG_FILE")"
+leftover="$(find "$(dirname "$AWSCONFD_CONFIG_FILE")" -maxdepth 1 -name '.awsconfd.*' | wc -l | tr -d ' ')"
+assert_eq "parser failure: no staged file is left behind" "0" "$leftover"
+
+p5_setup "p5_profile_mismatch_stops_build"
+before="$(cat "$AWSCONFD_CONFIG_FILE")"
+printf '[profile ops]\nregion = eu-west-1\n' > "$CONFIG_D/210-ops.conf"
+out="$(AWSCONFD_AWS_CHECK=auto FAKE_AWS_LIST_EXTRA=ghost PATH="${fake_bin}:${PATH}" "$BIN" build 2>&1)"; rc=$?
+assert_exit "profile mismatch: build exits 3" "3" "$rc"
+printf '[profile a b]\nregion = eu-west-1\n' > "$CONFIG_D/220-ab.conf"
+out_ab="$(AWSCONFD_AWS_CHECK=auto PATH="${fake_bin}:${PATH}" "$BIN" build 2>&1)"
+assert_contains "profile mismatch: names a profile the AWS CLI ignores" "$out_ab" "only awsconfd sees profile \"a b\""
+rm -f "$CONFIG_D/220-ab.conf"
+assert_contains "profile mismatch: names the profile only the CLI sees" "$out" "only the AWS CLI sees profile \"ghost\""
+assert_eq "profile mismatch: the installed config is unchanged" "$before" "$(cat "$AWSCONFD_CONFIG_FILE")"
+
+out="$(AWSCONFD_AWS_CHECK=auto FAKE_AWS_LIST_EXTRA=ghost PATH="${fake_bin}:${PATH}" "$BIN" build --no-aws-check 2>&1)"; rc=$?
+assert_exit "--no-aws-check: build exits 0" "0" "$rc"
+assert_contains "--no-aws-check: the config is rebuilt" "$(cat "$AWSCONFD_CONFIG_FILE")" "[profile ops]"
+
+p5_setup "p5_setting_off_and_invalid"
+printf '[profile ops]\nregion = eu-west-1\n' > "$CONFIG_D/210-ops.conf"
+out="$(AWSCONFD_AWS_CHECK=bogus PATH="${fake_bin}:${PATH}" "$BIN" build 2>&1)"; rc=$?
+assert_exit "AWSCONFD_AWS_CHECK=bogus: build exits 2" "2" "$rc"
+assert_contains "AWSCONFD_AWS_CHECK=bogus: says which values work" "$out" "AWSCONFD_AWS_CHECK must be auto or off"
+AWSCONFD_AWS_CHECK=off FAKE_AWS_LOG="${_case_dir}/aws.log" FAKE_AWS_LIST_EXTRA=ghost PATH="${fake_bin}:${PATH}" \
+    "$BIN" build >/dev/null 2>&1
+assert_exit "AWSCONFD_AWS_CHECK=off: build exits 0" "0" "$?"
+if [[ -s "${_case_dir}/aws.log" ]]; then
+    fail "AWSCONFD_AWS_CHECK=off: the AWS CLI is not run"
+else
+    pass "AWSCONFD_AWS_CHECK=off: the AWS CLI is not run"
+fi
+
+p5_setup "p5_cli_v1_skipped"
+printf '[profile ops]\nregion = eu-west-1\n' > "$CONFIG_D/210-ops.conf"
+out="$(AWSCONFD_AWS_CHECK=auto FAKE_AWS_VERSION=1.36.0 FAKE_AWS_LIST_EXTRA=ghost PATH="${fake_bin}:${PATH}" \
+    "$BIN" --verbose build 2>&1)"; rc=$?
+assert_exit "AWS CLI v1: build exits 0" "0" "$rc"
+assert_contains "AWS CLI v1: --verbose says the check was skipped" "$out" "aws check: skipped (AWS CLI 1.36.0 is version 1)"
+
+p5_setup "p5_no_cli_on_path"
+printf '[profile ops]\nregion = eu-west-1\n' > "$CONFIG_D/210-ops.conf"
+if PATH="/usr/bin:/bin" command -v aws >/dev/null 2>&1; then
+    printf '  [SKIP] no-AWS-CLI build (aws is in /usr/bin or /bin here)\n'
+else
+    out="$(AWSCONFD_AWS_CHECK=auto PATH="/usr/bin:/bin" "$BIN" --verbose build 2>&1)"; rc=$?
+    assert_exit "no AWS CLI: build exits 0" "0" "$rc"
+    assert_contains "no AWS CLI: --verbose says the check was skipped" "$out" "aws check: skipped (the AWS CLI is not on PATH)"
+fi
+
+p5_setup "p5_check_ignores_credentials_and_aws_profile"
+mkdir -p "$_case_home/.aws"
+printf '[legacy-admin]\naws_access_key_id = AKIAEXAMPLE\naws_secret_access_key = secret\n' > "$_case_home/.aws/credentials"
+printf '[profile ops]\nregion = eu-west-1\n' > "$CONFIG_D/210-ops.conf"
+AWS_PROFILE=missing AWSCONFD_AWS_CHECK=auto PATH="${fake_bin}:${PATH}" "$BIN" build >/dev/null 2>&1
+assert_exit "credentials-file profiles don't count as a mismatch" "0" "$?"
+
+p5_setup "p5_dry_run"
+before="$(cat "$AWSCONFD_CONFIG_FILE")"
+printf '[profile ops]\nregion = eu-west-1\n' > "$CONFIG_D/210-ops.conf"
+out="$(AWSCONFD_AWS_CHECK=auto FAKE_AWS_LIST_EXTRA=ghost PATH="${fake_bin}:${PATH}" "$BIN" build --dry-run 2>&1)"; rc=$?
+assert_exit "dry-run, check fails: exits 3" "3" "$rc"
+assert_contains "dry-run, check fails: says nothing was written" "$out" "dry-run: build would stop here (exit 3); nothing was written"
+assert_eq "dry-run, check fails: the installed config is unchanged" "$before" "$(cat "$AWSCONFD_CONFIG_FILE")"
+out="$(AWSCONFD_AWS_CHECK=auto PATH="${fake_bin}:${PATH}" "$BIN" build --dry-run 2>&1)"; rc=$?
+assert_exit "dry-run, check passes: exits 0" "0" "$rc"
+assert_contains "dry-run, check passes: prints the preview" "$out" "[profile ops]"
+assert_eq "dry-run, check passes: the installed config is unchanged" "$before" "$(cat "$AWSCONFD_CONFIG_FILE")"
+
+p5_setup "p5_hook_warns_once"
+printf '[profile ops]\nregion = eu-west-1\n' > "$CONFIG_D/210-ops.conf"
+out="$(AWSCONFD_AWS_CHECK=auto FAKE_AWS_LIST_EXTRA=ghost PATH="${fake_bin}:${PATH}" "$BIN" build --quiet --hook 2>&1)"; rc=$?
+assert_exit "hook, check fails: exits 3" "3" "$rc"
+assert_contains "hook, check fails: one warning that points at build" "$out" "the AWS CLI rejected the rebuilt config"
+assert_eq "hook, check fails: exactly one line" "1" "$(printf '%s\n' "$out" | wc -l | tr -d ' ')"
+out="$(AWSCONFD_AWS_CHECK=auto FAKE_AWS_LOG="${_case_dir}/aws.log" FAKE_AWS_LIST_EXTRA=ghost PATH="${fake_bin}:${PATH}" \
+    "$BIN" build --quiet --hook 2>&1)"; rc=$?
+assert_exit "hook, same rejected config: still exits 3" "3" "$rc"
+assert_eq "hook, same rejected config: prints nothing" "" "$out"
+case "$(cat "${_case_dir}/aws.log" 2>/dev/null)" in
+    *"list-profiles"*) fail "hook, same rejected config: the AWS CLI is not run again" ;;
+    *) pass "hook, same rejected config: the AWS CLI is not run again" ;;
+esac
+# The hook tries again once the fragments change.
+printf '[profile ops2]\nregion = eu-west-1\n' > "$CONFIG_D/220-ops2.conf"
+out="$(AWSCONFD_AWS_CHECK=auto PATH="${fake_bin}:${PATH}" "$BIN" build --quiet --hook 2>&1)"; rc=$?
+assert_exit "hook, after a fix: the build goes through" "0" "$rc"
+assert_contains "hook, after a fix: the new profile is installed" "$(cat "$AWSCONFD_CONFIG_FILE")" "[profile ops]"
+
+# Opt-in: the real AWS CLI agrees with awsconfd on a config that uses every
+# section type, a quoted profile name and a nested block.
+if [[ ${AWSCONFD_TEST_REAL_AWS:-} == "1" ]] && command -v aws >/dev/null 2>&1; then
+    setup_case "p5_real_aws_cli"
+    "$BIN" init -y >/dev/null 2>&1
+    cat > "$CONFIG_D/200-all.conf" << 'FRAGMENT'
+[default]
+region = eu-west-2
+
+[sso-session corp]
+sso_start_url = https://example.awsapps.com/start
+sso_region = eu-west-2
+sso_registration_scopes = sso:account:access
+
+[profile dev]
+sso_session = corp
+sso_account_id = 111122223333
+sso_role_name = Admin
+s3 =
+    max_concurrent_requests = 20
+
+[profile 'my prof']
+region = eu-west-1
+
+[services local]
+s3 =
+  endpoint_url = http://localhost:9000
+FRAGMENT
+    chmod 0600 "$CONFIG_D/200-all.conf"
+    out="$(AWSCONFD_AWS_CHECK=auto "$BIN" build 2>&1)"; rc=$?
+    assert_exit "real AWS CLI: reads the built config and agrees on its profiles" "0" "$rc"
+else
+    printf '  [SKIP] real AWS CLI build check (set AWSCONFD_TEST_REAL_AWS=1 with aws on PATH)\n'
+fi
+
+setup_case "p5_login_session_w8"
+"$BIN" init -y >/dev/null 2>&1
+cat > "$CONFIG_D/200-mixed.conf" << 'FRAGMENT'
+[profile mixed]
+login_session = arn:aws:iam::111122223333:user/me
+role_arn = arn:aws:iam::111122223333:role/r
+credential_source = Environment
+region = eu-west-2
+
+[profile plain]
+login_session = arn:aws:iam::111122223333:user/me
+region = eu-west-2
+FRAGMENT
+out="$("$BIN" doctor 2>&1)"
+assert_contains "W8: login_session with role_arn is flagged" "$out" "W8: 200-mixed.conf line 2: profile 'mixed' has login_session and also role_arn"
+case "$out" in
+    *"profile 'plain' has login_session"*) fail "W8: login_session on its own is not flagged" ;;
+    *) pass "W8: login_session on its own is not flagged" ;;
+esac
+"$BIN" build >/dev/null 2>&1
+assert_exit "W8 is advisory: build still exits 0" "0" "$?"
 
 # =============================================================================
 printf '\n=== Summary ===\n'

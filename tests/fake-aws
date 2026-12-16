@@ -26,6 +26,9 @@
 #                     line per call, arguments shell-quoted.
 #   FAKE_AWS_EXIT     if set, exit with this code after logging and do
 #                     nothing else (simulates a broken CLI).
+#   FAKE_AWS_LIST_EXTRA  for `configure list-profiles`: extra names, one
+#                     per line, printed after the real ones (simulates a
+#                     parser that disagrees with awsconfd).
 #   FAKE_AWS_WIZARD   for `configure sso` and `configure sso-session`: a
 #                     file whose text the wizard appends to the config
 #                     file, as if a person had answered its prompts. The
@@ -662,6 +665,9 @@ case "${POSITIONAL[1]}" in
         ;;
     list-profiles)
         _cmd_list_profiles
+        if [[ -n ${FAKE_AWS_LIST_EXTRA:-} ]]; then
+            printf '%s\n' "$FAKE_AWS_LIST_EXTRA"
+        fi
         ;;
     sso|sso-session)
         if [[ -n ${FAKE_AWS_LOG:-} ]]; then
