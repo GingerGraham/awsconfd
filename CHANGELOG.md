@@ -6,6 +6,25 @@ All notable changes to awsconfd are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `doctor` warns (W8) about a profile that has `login_session`, as
+  written by `aws login`, and also `sso_session`, `role_arn` or
+  `credential_process`. AWS doesn't document which one the CLI uses.
+- `build --no-aws-check` and `AWSCONFD_AWS_CHECK=auto|off` turn off the
+  AWS CLI check below.
+
+### Changed
+
+- When AWS CLI v2 is on `PATH`, `build` now has it read the new config
+  with `aws configure list-profiles` before installing it. If the CLI
+  can't parse the file, or lists different profiles than awsconfd parsed
+  from the fragments, the build stops with exit 3 and `~/.aws/config` is
+  left as it was. This was a warning printed after the file was
+  installed. The CLI is given an empty credentials file, so only the
+  generated config is checked. Without the AWS CLI, or with v1, nothing
+  changes.
+
 ## [0.6.0] - 2026-12-16
 
 ### Added

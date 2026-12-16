@@ -59,6 +59,11 @@ validation failure - there's nothing to enforce.
 | W5  | A `[sso-session]` is defined but referenced by no profile                                                |
 | W6  | `sso_registration_scopes` absent from an `[sso-session]`                                                 |
 | W7  | `config.d` contains a file that is neither `*.conf` nor `*.conf.disabled`                                |
+| W8  | A profile has `login_session` and also `sso_session`, `role_arn` or `credential_process`                 |
+
+W8: `aws login` writes `login_session`. AWS doesn't document which setting
+the CLI uses when a profile also has another way to get credentials, so
+this is a warning until it does.
 
 ## `credential_process` notes
 
@@ -73,13 +78,36 @@ as configuration, not a secret store. `awsconfd` keeps fragments mode `0600`,
 but they are not encrypted. If a command line embeds credentials or other
 sensitive material directly, that risk is yours to manage.
 
-## Post-build cross-check - non-fatal
+## AWS CLI check - blocking, before install
 
-If `aws` is on `PATH`, `build` compares the profile set `awsconfd` parsed
-against `aws configure list-profiles`, including any profile names it can see
-read-only in the shared credentials file. Any mismatch prints a loud warning
-(our parser and AWS's disagree - almost certainly a bug in this tool, please
-report it) but never blocks. If `aws` is absent, nothing is printed.
+When AWS CLI v2 is on `PATH`, `build` runs
+`aws configure list-profiles` against the config it is about to install,
+before moving it into place. The build stops with exit 3, and
+`~/.aws/config` is left as it was, when:
+
+- the AWS CLI exits non-zero, which usually means it can't parse the file
+  (its message is shown), or
+- the profiles the AWS CLI lists differ from the profiles `awsconfd` parsed
+  from the fragments. The message names the profiles only one side sees.
+  This is almost certainly a bug in `awsconfd`'s parser; please report it.
+
+The check reads only the generated config: the AWS CLI is given an empty
+credentials file, and `AWS_PROFILE` and `AWS_DEFAULT_PROFILE` are unset for
+it. It runs only when `build` would change the file, so a no-op build never
+starts the AWS CLI.
+
+The check is skipped, silently (or with a `--verbose` note), when:
+
+- `aws` is not on `PATH` (the AWS CLI is optional),
+- `aws --version` reports version 1, or no version,
+- `build --no-aws-check` is used, or
+- `AWSCONFD_AWS_CHECK=off` is set. Any value other than `auto` or `off` is
+  a usage error (exit 2).
+
+`build --dry-run` runs the check too, and reports exit 3 instead of the
+preview when it fails. The shell hook prints one warning for each rejected
+config, not one at every prompt, and doesn't start the AWS CLI again until
+the fragments change.
 
 ## How `add-sso` and `add-profile` update a section
 
