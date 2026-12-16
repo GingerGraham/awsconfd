@@ -6,6 +6,8 @@ All notable changes to awsconfd are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-16
+
 ### Added
 
 - `doctor` warns (W8) about a profile that has `login_session`, as
