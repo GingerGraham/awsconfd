@@ -5936,18 +5936,313 @@ cmd_migrate() {
 }
 
 # =============================================================================
-# self-update / uninstall - unchanged in scope from the original delivery.
-# Not addressed by the Part A/B review; self-update needs release
-# infrastructure that doesn't exist yet, and the top-level `uninstall`
-# command (distinct from `watch --uninstall` above, which IS implemented)
-# was never in scope for either part. Left as clear, honest stubs.
+# SELF-UPDATE (plan P6)
 # =============================================================================
+# Replaces this copy of awsconfd with the latest GitHub release, or a ref
+# given with --ref. It downloads raw/<ref>/awsconfd and awsconfd.sha256 from
+# the repository, as install.sh does (the releases carry no assets), and
+# decides "up to date" by comparing SHA-256 sums, not VERSION. A copy
+# managed by workbench is left to 'wb update'.
+
+: "${AWSCONFD_REPO:=https://github.com/GingerGraham/awsconfd}"
+readonly EXIT_UPDATE_AVAILABLE=4
+
+# >>> shared: release download and verify >>>
+# This block is kept byte-identical in awsconfd and install.sh, and
+# tests/run-tests.sh fails if the two copies differ. Neither file sources the
+# other: install.sh runs before any awsconfd exists, and awsconfd must work
+# without install.sh. Errors go to stderr as plain "ERROR:" lines.
+
+# True when $1 is a tag or branch name that is safe to put in a URL.
+_valid_ref() {
+    case "$1" in
+        ""|-*|*..*) return 1 ;;
+    esac
+    case "$1" in
+        *[!A-Za-z0-9._/-]*) return 1 ;;
+    esac
+    return 0
+}
+
+# Writes the body at URL $1 to stdout, with curl, or wget when there is no
+# curl. Asks caches along the way for a fresh copy.
+_fetch_url() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL -H Cache-Control:no-cache -H Pragma:no-cache "$1"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O- --header=Cache-Control:no-cache --header=Pragma:no-cache "$1"
+    else
+        printf 'ERROR: neither curl nor wget found, so nothing can be downloaded\n' >&2
+        return 1
+    fi
+}
+
+# Prints the SHA-256 of file $1, with sha256sum, or shasum on stock macOS.
+_sha256_of() {
+    local sum
+    if command -v sha256sum >/dev/null 2>&1; then
+        sum="$(sha256sum < "$1")" || return 1
+    elif command -v shasum >/dev/null 2>&1; then
+        sum="$(shasum -a 256 < "$1")" || return 1
+    else
+        printf 'ERROR: neither sha256sum nor shasum found, so the checksum cannot be verified\n' >&2
+        return 1
+    fi
+    printf '%s\n' "${sum%% *}"
+}
+
+# Prints the tag of the latest GitHub release of repository URL $1, which
+# must be https://github.com/OWNER/NAME.
+_latest_release_tag() {
+    local slug="${1%.git}" json tag
+    slug="${slug%/}"
+    case "$slug" in
+        https://github.com/*/*) slug="${slug#https://github.com/}" ;;
+        *)
+            printf 'ERROR: %s is not a https://github.com/ URL, so its latest release cannot be looked up\n' "$1" >&2
+            return 1
+            ;;
+    esac
+    if ! json="$(_fetch_url "https://api.github.com/repos/${slug}/releases/latest")"; then
+        printf 'ERROR: could not look up the latest release of %s\n' "$slug" >&2
+        return 1
+    fi
+    # awk, not head: head can exit early and fail the pipe under pipefail.
+    tag="$(printf '%s\n' "$json" | sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | awk 'NR == 1')"
+    if [[ -z $tag ]] || ! _valid_ref "$tag"; then
+        printf 'ERROR: could not read a release tag for %s\n' "$slug" >&2
+        return 1
+    fi
+    printf '%s\n' "$tag"
+}
+
+# Downloads awsconfd and awsconfd.sha256 at ref $2 of repository URL $1 into
+# directory $3, and checks the script against the checksum. The checksum
+# guards against a corrupt or cut-off download. It is not a signature: both
+# files come from the same place.
+_fetch_verified() {
+    local repo="$1" ref="$2" dir="$3"
+    local base expected actual cache_bust
+    base="${repo%.git}"
+    base="${base%/}/raw/${ref}"
+    cache_bust="$(date +%s)"
+    if ! _fetch_url "${base}/awsconfd?_=${cache_bust}" > "${dir}/awsconfd"; then
+        printf 'ERROR: could not download awsconfd (ref: %s)\n' "$ref" >&2
+        return 1
+    fi
+    # Published with every release and kept true on every commit, so a
+    # missing one is an error, not a warning.
+    if ! _fetch_url "${base}/awsconfd.sha256?_=${cache_bust}" > "${dir}/awsconfd.sha256"; then
+        printf 'ERROR: could not download awsconfd.sha256 (ref: %s); refusing to install unverified code\n' "$ref" >&2
+        return 1
+    fi
+    expected="$(awk 'NR == 1 {print $1}' "${dir}/awsconfd.sha256")"
+    actual="$(_sha256_of "${dir}/awsconfd")" || return 1
+    if [[ $expected != "$actual" ]]; then
+        printf 'ERROR: Checksum mismatch for awsconfd (ref: %s)\n' "$ref" >&2
+        printf '  Expected: %s\n' "$expected" >&2
+        printf '  Got:      %s\n' "$actual" >&2
+        return 1
+    fi
+    return 0
+}
+# <<< shared: release download and verify <<<
+
+# True when version $1 is newer than version $2. Both are X.Y.Z, with or
+# without a leading "v". Returns 2 when either is not X.Y.Z, so the caller
+# can tell "not newer" from "can't compare". Bash 3.2 has no sort -V.
+_version_newer() {
+    local a="${1#v}" b="${2#v}"
+    local a_major a_minor a_patch b_major b_minor b_patch
+    case "$a" in
+        *[!0-9.]*|*.*.*.*|*..*|.*|*.) return 2 ;;
+        *.*.*) ;;
+        *) return 2 ;;
+    esac
+    case "$b" in
+        *[!0-9.]*|*.*.*.*|*..*|.*|*.) return 2 ;;
+        *.*.*) ;;
+        *) return 2 ;;
+    esac
+    IFS=. read -r a_major a_minor a_patch <<< "$a"
+    IFS=. read -r b_major b_minor b_patch <<< "$b"
+    # 10# keeps a leading zero from being read as octal.
+    a_major=$((10#$a_major)); a_minor=$((10#$a_minor)); a_patch=$((10#$a_patch))
+    b_major=$((10#$b_major)); b_minor=$((10#$b_minor)); b_patch=$((10#$b_patch))
+    if [[ $a_major -ne $b_major ]]; then
+        if [[ $a_major -gt $b_major ]]; then return 0; else return 1; fi
+    fi
+    if [[ $a_minor -ne $b_minor ]]; then
+        if [[ $a_minor -gt $b_minor ]]; then return 0; else return 1; fi
+    fi
+    if [[ $a_patch -gt $b_patch ]]; then return 0; else return 1; fi
+}
+
+# Refuses, with the reason on stderr, when the copy at $1 can't or shouldn't
+# be replaced in place.
+_self_update_target_ok() {
+    local self="$1" dir
+    dir="$(dirname "$self")"
+    if [[ -L $self ]]; then
+        _err "self-update: $(_display_path "$self") is a link to $(readlink "$self")"
+        _info "update the file it points to instead (for a git clone: git pull)"
+        return 1
+    fi
+    if [[ ! -f $self ]]; then
+        _err "self-update: $(_display_path "$self") is not a regular file"
+        return 1
+    fi
+    if [[ -e "${dir}/.git" ]]; then
+        _err "self-update: $(_display_path "$self") is in a git checkout"
+        _info "update it with git pull instead"
+        return 1
+    fi
+    if [[ ! -w $dir ]]; then
+        _err "self-update: no write permission on $(_display_path "$dir")"
+        _info "run it as the user that owns that directory"
+        return 1
+    fi
+    return 0
+}
+
+# The download directory, global so the EXIT trap can still remove it after
+# cmd_self_update has returned.
+_SELF_UPDATE_WORK=""
 
 cmd_self_update() {
-    _err "self-update: not implemented yet (needs release infrastructure - GitHub Actions, checksums)"
-    _info "for now: re-run install.sh, or 'git pull' and './install.sh --local' from a clone"
-    return 1
+    local check=0 ref="" ref_given=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --check) check=1; shift ;;
+            --ref)
+                if [[ $# -lt 2 || -z $2 ]]; then
+                    _err "self-update: --ref needs a value (a tag or branch)"
+                    return 2
+                fi
+                ref="$2"
+                ref_given=1
+                shift 2
+                ;;
+            --ref=*)
+                ref="${1#--ref=}"
+                ref_given=1
+                shift
+                ;;
+            *) _err "self-update: unknown option $1"; return 2 ;;
+        esac
+    done
+
+    if _managed_by_workbench; then
+        _err "self-update: this copy is managed by workbench"
+        _info "update it with 'wb update awsconfd'"
+        return 2
+    fi
+
+    local self
+    if ! self="$(_self_path)"; then
+        _err "self-update: cannot work out where this copy of ${PROG} is"
+        return 1
+    fi
+    if [[ $check -eq 0 ]]; then
+        _self_update_target_ok "$self" || return 1
+    fi
+
+    if [[ $ref_given -eq 1 ]]; then
+        if ! _valid_ref "$ref"; then
+            _err "self-update: invalid ref: $ref"
+            return 2
+        fi
+    else
+        if ! ref="$(_latest_release_tag "$AWSCONFD_REPO")"; then
+            _info "use --ref TAG to name the version to install"
+            return 1
+        fi
+    fi
+
+    local installed_sum
+    installed_sum="$(_sha256_of "$self")" || return 1
+
+    _SELF_UPDATE_WORK="$(mktemp -d "${TMPDIR:-/tmp}/.awsconfd-update.XXXXXX")"
+    trap 'rm -rf "${_SELF_UPDATE_WORK:-}"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    local work="$_SELF_UPDATE_WORK"
+
+    if [[ $check -eq 1 ]]; then
+        _self_update_check "$self" "$ref" "$installed_sum" "$work" "$ref_given"
+        return
+    fi
+
+    _fetch_verified "$AWSCONFD_REPO" "$ref" "$work" || return 1
+    if ! bash -n "${work}/awsconfd" 2>/dev/null; then
+        _err "self-update: the downloaded awsconfd (ref: ${ref}) is not a valid bash script; nothing was changed"
+        return 1
+    fi
+
+    local new_sum
+    new_sum="$(_sha256_of "${work}/awsconfd")" || return 1
+    if [[ $new_sum == "$installed_sum" ]]; then
+        _success "already up to date: $(_display_path "$self") matches ${ref}"
+        return 0
+    fi
+
+    # With no --ref, never step back from a newer copy, such as one
+    # installed from main. --ref is the way to choose an older version.
+    if [[ $ref_given -eq 0 ]] && _version_newer "$VERSION" "$ref"; then
+        _info "this copy (${VERSION}) is newer than the latest release (${ref}); nothing to do"
+        _info "use --ref ${ref} to install the release anyway"
+        return 0
+    fi
+
+    if [[ $DRY_RUN -eq 1 ]]; then
+        _info "would replace $(_display_path "$self") (${VERSION}, sha256 ${installed_sum:0:12}) with ${ref} (sha256 ${new_sum:0:12})"
+        _info "the download passed its checksum check; nothing was changed"
+        return 0
+    fi
+
+    # A new file beside the old one, then mv: the replacement is atomic, and
+    # a running awsconfd keeps reading the old file, which it has open.
+    local staged
+    staged="$(mktemp "$(dirname "$self")/.awsconfd.XXXXXX")"
+    if ! cp "${work}/awsconfd" "$staged" || ! chmod 0755 "$staged" || ! mv -f "$staged" "$self"; then
+        rm -f "$staged"
+        _err "self-update: could not replace $(_display_path "$self"); it is unchanged"
+        return 1
+    fi
+    _success "updated $(_display_path "$self") to ${ref} (sha256 ${new_sum:0:12})"
+    return 0
 }
+
+# self-update --check: compares the running file with the published checksum
+# of ref $2. Exit 0 when they match or this copy is newer than the latest
+# release, EXIT_UPDATE_AVAILABLE when they differ.
+_self_update_check() {
+    local self="$1" ref="$2" installed_sum="$3" work="$4" ref_given="$5"
+    local base published_sum
+    base="${AWSCONFD_REPO%.git}"
+    base="${base%/}/raw/${ref}"
+    if ! _fetch_url "${base}/awsconfd.sha256?_=$(date +%s)" > "${work}/awsconfd.sha256"; then
+        _err "self-update: could not download awsconfd.sha256 (ref: ${ref})"
+        return 1
+    fi
+    published_sum="$(awk 'NR == 1 {print $1}' "${work}/awsconfd.sha256")"
+    printf 'installed: %s (sha256 %s) at %s\n' "$VERSION" "${installed_sum:0:12}" "$(_display_path "$self")"
+    printf 'latest:    %s (sha256 %s)\n' "$ref" "${published_sum:0:12}"
+    if [[ $published_sum == "$installed_sum" ]]; then
+        printf 'status:    up to date\n'
+        return 0
+    fi
+    if [[ $ref_given -eq 0 ]] && _version_newer "$VERSION" "$ref"; then
+        printf 'status:    this copy is newer than the latest release\n'
+        return 0
+    fi
+    printf 'status:    update available\n'
+    return $EXIT_UPDATE_AVAILABLE
+}
+
+# =============================================================================
+# UNINSTALL
+# =============================================================================
 
 cmd_uninstall() {
     local purge=0
@@ -6055,7 +6350,11 @@ COMMANDS
     watch --status        Show watcher state
     watch --uninstall     Remove the watcher
     hook bash|zsh         Print shell integration for eval
-    self-update           Update ${PROG} in place (not yet implemented)
+    self-update           Replace this copy with the latest GitHub release,
+                          after checking its SHA-256. --check reports
+                          whether one is available (exit 4 if so);
+                          --ref TAG installs a given tag or branch. A copy
+                          managed by workbench is updated with 'wb update'
     uninstall [--purge]   Remove the watcher; optionally restore a backup
 
 GLOBAL OPTIONS
@@ -6065,8 +6364,8 @@ GLOBAL OPTIONS
     -v, --verbose         Show extra diagnostic detail
     -y, --yes             Assume yes to confirmations
         --dry-run         Show what would change and write nothing (build, capture,
-                          apply, migrate, enable, disable). Other commands that
-                          write refuse it.
+                          apply, migrate, enable, disable, self-update). Other
+                          commands that write refuse it.
         --strict          Enforce the numbering scheme in scheme.conf
         --config-dir DIR  Override ~/.aws/config.d
         --config-file F   Override ~/.aws/config
@@ -6085,6 +6384,8 @@ ENVIRONMENT
                           v2, when it is on PATH, to read each new config
                           before installing it; off skips that check, as
                           build --no-aws-check does.
+    AWSCONFD_REPO         Repository self-update downloads from
+                          (default https://github.com/GingerGraham/awsconfd)
 
 FILES
     ~/.aws/config                     Generated. Do not edit.
@@ -6101,7 +6402,8 @@ EXIT STATUS
     1  runtime error
     2  usage error
     3  validation failure
-    4  status --check: the config is stale
+    4  status --check: the config is stale; self-update --check: an
+       update is available
     5  drift: ~/.aws/config was edited outside ${PROG} since the last build,
        and it was not captured
 
@@ -6218,7 +6520,7 @@ main() {
 
     if [[ $DRY_RUN -eq 1 ]]; then
         case "$cmd" in
-            init|add-sso|add-profile|watch|self-update|uninstall)
+            init|add-sso|add-profile|watch|uninstall)
                 _err "${cmd}: --dry-run isn't supported for this command; nothing was changed"
                 return 2
                 ;;

@@ -6,6 +6,19 @@ All notable changes to awsconfd are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `self-update` replaces the running copy with the latest GitHub release.
+  It downloads `awsconfd` and `awsconfd.sha256` from the release tag,
+  refuses a missing or mismatched checksum, and swaps the file in with one
+  atomic `mv`. `--check` reports whether an update exists (exit 4 if so),
+  `--ref TAG` installs a given tag or branch, and `--dry-run` downloads and
+  checks the release but changes nothing. Without `--ref` it never replaces
+  a copy newer than the latest release. It refuses symlinks, copies in a
+  git clone and directories you can't write to, and points a
+  workbench-managed copy at `wb update awsconfd`. `AWSCONFD_REPO` sets the
+  repository it downloads from.
+
 ## [0.7.0] - 2026-12-16
 
 ### Added
