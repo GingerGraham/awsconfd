@@ -6,6 +6,8 @@ All notable changes to awsconfd are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-20
+
 ### Added
 
 - `self-update` replaces the running copy with the latest GitHub release.
