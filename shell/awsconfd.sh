@@ -121,6 +121,9 @@ _awsconfd_complete() {
         doctor)
             printf '%s\n' --fix
             ;;
+        self-update)
+            printf '%s\n' --check --ref --dry-run
+            ;;
         capture)
             local prev="" i=1 w
             for w in "$@"; do

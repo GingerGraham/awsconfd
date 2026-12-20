@@ -16,18 +16,14 @@ REQUIRE_LOCAL=0
 # Global so the EXIT trap can still see it after main() has returned.
 tmpdir=""
 
-# Detect which hash tool to use
-if command -v sha256sum >/dev/null 2>&1; then
-    hash_cmd="sha256sum"
-elif command -v shasum >/dev/null 2>&1; then
-    hash_cmd="shasum -a 256"
-else
-    echo "ERROR: Neither sha256sum nor shasum found. Cannot verify checksum." >&2
-    exit 1
-fi
+# >>> shared: release download and verify >>>
+# This block is kept byte-identical in awsconfd and install.sh, and
+# tests/run-tests.sh fails if the two copies differ. Neither file sources the
+# other: install.sh runs before any awsconfd exists, and awsconfd must work
+# without install.sh. Errors go to stderr as plain "ERROR:" lines.
 
-# True when $1 looks like a git tag or branch name we are willing to put in a URL.
-valid_ref() {
+# True when $1 is a tag or branch name that is safe to put in a URL.
+_valid_ref() {
     case "$1" in
         ""|-*|*..*) return 1 ;;
     esac
@@ -37,19 +33,103 @@ valid_ref() {
     return 0
 }
 
-# Prints the ref to install. $1 is the download command.
+# Writes the body at URL $1 to stdout, with curl, or wget when there is no
+# curl. Asks caches along the way for a fresh copy.
+_fetch_url() {
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL -H Cache-Control:no-cache -H Pragma:no-cache "$1"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O- --header=Cache-Control:no-cache --header=Pragma:no-cache "$1"
+    else
+        printf 'ERROR: neither curl nor wget found, so nothing can be downloaded\n' >&2
+        return 1
+    fi
+}
+
+# Prints the SHA-256 of file $1, with sha256sum, or shasum on stock macOS.
+_sha256_of() {
+    local sum
+    if command -v sha256sum >/dev/null 2>&1; then
+        sum="$(sha256sum < "$1")" || return 1
+    elif command -v shasum >/dev/null 2>&1; then
+        sum="$(shasum -a 256 < "$1")" || return 1
+    else
+        printf 'ERROR: neither sha256sum nor shasum found, so the checksum cannot be verified\n' >&2
+        return 1
+    fi
+    printf '%s\n' "${sum%% *}"
+}
+
+# Prints the tag of the latest GitHub release of repository URL $1, which
+# must be https://github.com/OWNER/NAME.
+_latest_release_tag() {
+    local slug="${1%.git}" json tag
+    slug="${slug%/}"
+    case "$slug" in
+        https://github.com/*/*) slug="${slug#https://github.com/}" ;;
+        *)
+            printf 'ERROR: %s is not a https://github.com/ URL, so its latest release cannot be looked up\n' "$1" >&2
+            return 1
+            ;;
+    esac
+    if ! json="$(_fetch_url "https://api.github.com/repos/${slug}/releases/latest")"; then
+        printf 'ERROR: could not look up the latest release of %s\n' "$slug" >&2
+        return 1
+    fi
+    # awk, not head: head can exit early and fail the pipe under pipefail.
+    tag="$(printf '%s\n' "$json" | sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | awk 'NR == 1')"
+    if [[ -z $tag ]] || ! _valid_ref "$tag"; then
+        printf 'ERROR: could not read a release tag for %s\n' "$slug" >&2
+        return 1
+    fi
+    printf '%s\n' "$tag"
+}
+
+# Downloads awsconfd and awsconfd.sha256 at ref $2 of repository URL $1 into
+# directory $3, and checks the script against the checksum. The checksum
+# guards against a corrupt or cut-off download. It is not a signature: both
+# files come from the same place.
+_fetch_verified() {
+    local repo="$1" ref="$2" dir="$3"
+    local base expected actual cache_bust
+    base="${repo%.git}"
+    base="${base%/}/raw/${ref}"
+    cache_bust="$(date +%s)"
+    if ! _fetch_url "${base}/awsconfd?_=${cache_bust}" > "${dir}/awsconfd"; then
+        printf 'ERROR: could not download awsconfd (ref: %s)\n' "$ref" >&2
+        return 1
+    fi
+    # Published with every release and kept true on every commit, so a
+    # missing one is an error, not a warning.
+    if ! _fetch_url "${base}/awsconfd.sha256?_=${cache_bust}" > "${dir}/awsconfd.sha256"; then
+        printf 'ERROR: could not download awsconfd.sha256 (ref: %s); refusing to install unverified code\n' "$ref" >&2
+        return 1
+    fi
+    expected="$(awk 'NR == 1 {print $1}' "${dir}/awsconfd.sha256")"
+    actual="$(_sha256_of "${dir}/awsconfd")" || return 1
+    if [[ $expected != "$actual" ]]; then
+        printf 'ERROR: Checksum mismatch for awsconfd (ref: %s)\n' "$ref" >&2
+        printf '  Expected: %s\n' "$expected" >&2
+        printf '  Got:      %s\n' "$actual" >&2
+        return 1
+    fi
+    return 0
+}
+# <<< shared: release download and verify <<<
+
+# Prints the ref to install.
 #   1. --ref / AWSCONFD_REF
 #   2. BRANCH (compatibility)
 #   3. the latest GitHub release of REPO
 resolve_ref() {
-    local download_cmd="$1" ref=""
+    local ref=""
     if [[ -n $AWSCONFD_REF ]]; then
         ref="$AWSCONFD_REF"
     elif [[ -n $BRANCH ]]; then
         ref="$BRANCH"
     fi
     if [[ -n $ref ]]; then
-        if ! valid_ref "$ref"; then
+        if ! _valid_ref "$ref"; then
             echo "ERROR: invalid ref: $ref" >&2
             return 1
         fi
@@ -57,32 +137,11 @@ resolve_ref() {
         return 0
     fi
 
-    # The latest release needs the owner/repo, which we can only derive from
-    # a github.com URL.
-    local slug="${REPO%.git}"
-    slug="${slug%/}"
-    case "$slug" in
-        https://github.com/*/*) slug="${slug#https://github.com/}" ;;
-        *)
-            echo "ERROR: REPO is not a https://github.com/ URL, so the latest release can't be looked up" >&2
-            echo "  Set AWSCONFD_REF to the tag or branch to install." >&2
-            return 1
-            ;;
-    esac
-
-    local json tag
-    if ! json=$($download_cmd "https://api.github.com/repos/${slug}/releases/latest"); then
-        echo "ERROR: could not look up the latest release of ${slug}" >&2
-        echo "  Set AWSCONFD_REF=main to install the development branch." >&2
+    if ! ref="$(_latest_release_tag "$REPO")"; then
+        echo "  Set AWSCONFD_REF to the tag or branch to install (AWSCONFD_REF=main for the development branch)." >&2
         return 1
     fi
-    tag="$(printf '%s\n' "$json" | sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-    if [[ -z $tag ]] || ! valid_ref "$tag"; then
-        echo "ERROR: could not read a release tag for ${slug}" >&2
-        echo "  Set AWSCONFD_REF=main to install the development branch." >&2
-        return 1
-    fi
-    printf '%s\n' "$tag"
+    printf '%s\n' "$ref"
 }
 
 usage() {
@@ -177,75 +236,47 @@ main() {
     else
         echo "Source mode: remote download"
 
-        # Detect which download tool to use
-        local download_cmd
-        if command -v curl >/dev/null 2>&1; then
-            download_cmd="curl -fsSL -H Cache-Control:no-cache -H Pragma:no-cache"
-        elif command -v wget >/dev/null 2>&1; then
-            download_cmd="wget -q -O- --header=Cache-Control:no-cache --header=Pragma:no-cache"
-        else
-            echo "ERROR: Neither curl nor wget found. Cannot download." >&2
-            exit 1
-        fi
-
         local ref
-        ref=$(resolve_ref "$download_cmd") || exit 1
+        ref=$(resolve_ref) || exit 1
         echo "Installing ref: $ref"
 
         local base_url="${REPO%.git}"
         base_url="${base_url%/}"
-        local script_url="${base_url}/raw/${ref}/awsconfd"
-        local checksum_url="${base_url}/raw/${ref}/awsconfd.sha256"
-
-        local cache_bust
-        cache_bust=$(date +%s)
-        local script_url_cb="${script_url}?_=${cache_bust}"
-        local checksum_url_cb="${checksum_url}?_=${cache_bust}"
-
-        echo "Downloading awsconfd..."
-        echo "  from: $script_url"
-
-        if ! $download_cmd "$script_url_cb" > "$source_script"; then
-            echo "ERROR: Failed to download awsconfd (ref: $ref)" >&2
-            exit 1
-        fi
-
-        # The checksum is published with every release and kept true on every
-        # commit, so for a remote install a missing one is an error, not a
-        # warning. It guards against a corrupted transfer; it isn't a signature.
-        if ! $download_cmd "$checksum_url_cb" > "$source_checksum"; then
-            echo "ERROR: Could not download awsconfd.sha256 (ref: $ref); refusing to install unverified code" >&2
-            exit 1
-        fi
-    fi
-
-    # Always compute the source file hash so we can compare/update even
-    # when checksum metadata cannot be fetched.
-    local actual
-    actual=$($hash_cmd < "$source_script" | awk '{print $1}')
-
-    # Download and verify checksum
-    echo "Verifying checksum..."
-    if [[ ! -f "$source_checksum" ]]; then
-        echo "WARNING: Could not verify checksum (checksum file not found)" >&2
-    else
-        # Extract just the hash from the checksum file
-        local expected
-        expected=$(awk '{print $1}' "$source_checksum")
-
-        if [[ "$expected" != "$actual" ]]; then
-            echo "ERROR: Checksum mismatch!" >&2
-            echo "  Expected: $expected" >&2
-            echo "  Got:      $actual" >&2
+        echo "Downloading awsconfd and verifying its checksum..."
+        echo "  from: ${base_url}/raw/${ref}/awsconfd"
+        # Downloads into $tmpdir as awsconfd and awsconfd.sha256 ($source_script
+        # and $source_checksum), and refuses a missing or mismatched checksum.
+        if ! _fetch_verified "$REPO" "$ref" "$tmpdir"; then
             exit 1
         fi
         echo "  OK"
     fi
 
+    local actual
+    actual=$(_sha256_of "$source_script") || exit 1
+
+    # A local checkout is verified here; a remote download already was.
+    if [[ "$source_mode" == "local" ]]; then
+        echo "Verifying checksum..."
+        if [[ ! -f "$source_checksum" ]]; then
+            echo "WARNING: Could not verify checksum (checksum file not found)" >&2
+        else
+            local expected
+            expected=$(awk 'NR == 1 {print $1}' "$source_checksum")
+            if [[ "$expected" != "$actual" ]]; then
+                echo "ERROR: Checksum mismatch!" >&2
+                echo "  Expected: $expected" >&2
+                echo "  Got:      $actual" >&2
+                exit 1
+            fi
+            echo "  OK"
+        fi
+    fi
+
     local target="$INSTALL_DIR/awsconfd"
     local existing_hash=""
     if [[ -f "$target" ]]; then
-        existing_hash=$($hash_cmd < "$target" | awk '{print $1}')
+        existing_hash=$(_sha256_of "$target") || exit 1
         if [[ "$existing_hash" == "$actual" ]]; then
             echo "Existing installation already matches installer source. Reinstalling to ensure permissions and freshness."
         else

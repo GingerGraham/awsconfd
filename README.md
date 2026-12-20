@@ -74,6 +74,30 @@ Or from a clone:
 git clone https://github.com/GingerGraham/awsconfd && cd awsconfd && ./install.sh --local
 ```
 
+### Updating
+
+```bash
+awsconfd self-update --check   # exit 0: up to date; exit 4: an update is available
+awsconfd self-update           # install the latest release
+```
+
+`self-update` downloads `awsconfd` and `awsconfd.sha256` from the latest
+release, the same way `install.sh` does, and refuses to install a file whose
+checksum doesn't match. It then replaces the running copy in one atomic
+`mv`. It compares SHA-256 sums, not version numbers, to decide whether an
+update is needed. The checksum catches a corrupt or cut-off download; it is
+not a signature, because both files come from the same place.
+
+- `--ref TAG` installs a given tag or branch, including an older one.
+- `--dry-run` downloads and checks the release, prints what it would
+  replace, and changes nothing.
+- Without `--ref`, it never replaces a copy whose version is newer than the
+  latest release, such as one installed with `--ref main`.
+- It refuses a copy it shouldn't replace in place: a symlink (update the
+  file it points to), a copy inside a git clone (`git pull`), or a directory
+  you can't write to. It never runs `sudo`.
+- A copy managed by workbench is updated with `wb update awsconfd`.
+
 ## Quick start
 
 Pick the path that matches how you authenticate today. SSO-backed and
@@ -193,12 +217,12 @@ awsconfd --help
 | `watch --status`                        | Show watcher status                                                |
 | `watch --uninstall`                     | Remove watcher integration                                         |
 | `hook bash \| zsh`                      | Print shell hook snippet for prompt-time stale checks              |
-| `self-update`                           | Placeholder command (not implemented yet)                          |
+| `self-update [--check] [--ref TAG]`     | Replace this copy with the latest release (checksum-verified)      |
 | `uninstall [--purge]`                   | Uninstall watcher; optionally restore backup/purge state           |
 
 `--dry-run` shows what would change and writes nothing. It works with `build`,
-`apply`, `migrate`, `enable` and `disable`. Commands that can't preview
-(`init`, `add-sso`, `add-profile`, `watch`, `self-update`, `uninstall`, and
+`apply`, `migrate`, `enable`, `disable` and `self-update`. Commands that can't
+preview (`init`, `add-sso`, `add-profile`, `watch`, `uninstall`, and
 `doctor --fix`) refuse it with exit code 2 and change nothing.
 
 ## How it works
@@ -482,12 +506,6 @@ conflict), or `drift = refuse` is set. The message lists what changed, the
 **A build refuses with a validation error:** the message names the
 offending file, line, and rule (`docs/validation.md` has the fix for each).
 The existing output file is never touched by a failed build.
-
-## Known limitations
-
-`self-update` isn't implemented yet (needs release infrastructure this
-repo doesn't have set up). Re-run `install.sh`, or `git pull` +
-`./install.sh --local` from a clone, in the meantime.
 
 ## Using awsconfd with workbench
 

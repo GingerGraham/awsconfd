@@ -1188,7 +1188,7 @@ assert_eq "--dry-run before the command changes no file either" "$before" "$afte
 setup_case "dry_run_refusals"
 "$BIN" init -y >/dev/null 2>&1
 before="$(tree_snapshot "$_case_home")"
-for refused in "init" "add-sso" "add-profile" "watch --install" "uninstall" "self-update"; do
+for refused in "init" "add-sso" "add-profile" "watch --install" "uninstall"; do
     # shellcheck disable=SC2086  # word splitting of the command and its flag is intended
     out="$("$BIN" $refused --dry-run 2>&1)"; rc=$?
     after="$(tree_snapshot "$_case_home")"
@@ -1446,6 +1446,225 @@ cp "$INSTALLER" "${_case_dir}/clone/install.sh"
 out="$(INSTALL_DIR="$inst_dir" bash "${_case_dir}/clone/install.sh" --local 2>&1)"; rc=$?
 assert_exit "a local install without a checksum file still works" "0" "$rc"
 assert_contains "a local install without a checksum file warns" "$out" "WARNING"
+
+# =============================================================================
+section "self-update (plan P6)"
+# =============================================================================
+# Uses make_fake_github's fake curl: the "release" is this checkout's awsconfd,
+# and the installed copy is the same file with a line added, so the two
+# differ. Nothing touches the network.
+
+sha_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum < "$1" | awk '{print $1}'
+    else
+        shasum -a 256 < "$1" | awk '{print $1}'
+    fi
+}
+
+# Puts an older-looking copy of awsconfd at $1/awsconfd. $2, if given,
+# replaces its VERSION.
+make_installed_copy() {
+    local dir="$1" version="${2:-}"
+    mkdir -p "$dir"
+    if [[ -n $version ]]; then
+        sed "s/^readonly VERSION=\"[0-9.]*\"$/readonly VERSION=\"${version}\"/" "$BIN" > "${dir}/awsconfd"
+    else
+        cp "$BIN" "${dir}/awsconfd"
+    fi
+    printf '# an older build\n' >> "${dir}/awsconfd"
+    chmod 0755 "${dir}/awsconfd"
+}
+
+# run_self_update <awsconfd path> [args...] - runs it against the fake GitHub
+# in ${_case_dir}/fake, with FAKE_TAG as the latest release.
+run_self_update() {
+    env PATH="${_case_dir}/fake/bin:/usr/bin:/bin" \
+        FAKE_ROOT="${_case_dir}/fake" FAKE_LOG="${_case_dir}/curl.log" \
+        FAKE_TAG="${FAKE_TAG:-v9.9.9}" "$@" 2>&1
+}
+
+release_sum="$(sha_of "$BIN")"
+
+setup_case "self_update_latest"
+make_fake_github "${_case_dir}/fake" v9.9.9
+make_installed_copy "${_case_dir}/bin"
+out="$(run_self_update "${_case_dir}/bin/awsconfd" self-update)"; rc=$?
+assert_exit "self-update installs the latest release and exits 0" "0" "$rc"
+assert_eq "self-update replaced the file with the release" "$release_sum" "$(sha_of "${_case_dir}/bin/awsconfd")"
+assert_true "self-update leaves the file executable" "$([[ -x "${_case_dir}/bin/awsconfd" ]] && echo 0 || echo 1)"
+assert_contains "self-update says what it installed" "$out" "to v9.9.9"
+assert_contains "self-update fetched from the release tag" "$(cat "${_case_dir}/curl.log")" "/raw/v9.9.9/awsconfd"
+leftovers="$(find "${_case_dir}/bin" -name '.awsconfd.*' | wc -l | tr -d ' ')"
+assert_eq "self-update leaves no staging file behind" "0" "$leftovers"
+out="$(run_self_update "${_case_dir}/bin/awsconfd" self-update)"; rc=$?
+assert_exit "a second self-update exits 0" "0" "$rc"
+assert_contains "a second self-update says it is up to date" "$out" "already up to date"
+
+setup_case "self_update_check"
+make_fake_github "${_case_dir}/fake" v9.9.9
+make_installed_copy "${_case_dir}/bin"
+before="$(sha_of "${_case_dir}/bin/awsconfd")"
+out="$(run_self_update "${_case_dir}/bin/awsconfd" self-update --check)"; rc=$?
+assert_exit "self-update --check exits 4 when an update exists" "4" "$rc"
+assert_contains "self-update --check says an update is available" "$out" "update available"
+assert_contains "self-update --check names the release" "$out" "v9.9.9"
+assert_eq "self-update --check changes nothing" "$before" "$(sha_of "${_case_dir}/bin/awsconfd")"
+cp "$BIN" "${_case_dir}/bin/awsconfd"
+out="$(run_self_update "${_case_dir}/bin/awsconfd" self-update --check)"; rc=$?
+assert_exit "self-update --check exits 0 when up to date" "0" "$rc"
+assert_contains "self-update --check says up to date" "$out" "up to date"
+
+setup_case "self_update_dry_run"
+make_fake_github "${_case_dir}/fake" v9.9.9
+make_installed_copy "${_case_dir}/bin"
+before="$(tree_snapshot "$_case_dir/bin")"
+out="$(run_self_update "${_case_dir}/bin/awsconfd" self-update --dry-run)"; rc=$?
+assert_exit "self-update --dry-run exits 0" "0" "$rc"
+assert_contains "self-update --dry-run says what it would install" "$out" "would replace"
+assert_eq "self-update --dry-run leaves the install directory unchanged" "$before" "$(tree_snapshot "$_case_dir/bin")"
+out="$(run_self_update "${_case_dir}/bin/awsconfd" --dry-run self-update)"; rc=$?
+assert_exit "--dry-run before self-update exits 0 too" "0" "$rc"
+assert_eq "--dry-run before self-update changes nothing either" "$before" "$(tree_snapshot "$_case_dir/bin")"
+
+setup_case "self_update_checksum_mismatch"
+make_fake_github "${_case_dir}/fake" v9.9.9
+printf '%064d  awsconfd\n' 0 > "${_case_dir}/fake/site/v9.9.9/awsconfd.sha256"
+make_installed_copy "${_case_dir}/bin"
+before="$(sha_of "${_case_dir}/bin/awsconfd")"
+out="$(run_self_update "${_case_dir}/bin/awsconfd" self-update)"; rc=$?
+assert_exit "self-update refuses a checksum mismatch with exit 1" "1" "$rc"
+assert_contains "self-update says the checksum did not match" "$out" "Checksum mismatch"
+assert_eq "a checksum mismatch leaves the installed copy alone" "$before" "$(sha_of "${_case_dir}/bin/awsconfd")"
+
+setup_case "self_update_missing_checksum"
+make_fake_github "${_case_dir}/fake" v9.9.9
+rm -f "${_case_dir}/fake/site/v9.9.9/awsconfd.sha256"
+make_installed_copy "${_case_dir}/bin"
+before="$(sha_of "${_case_dir}/bin/awsconfd")"
+out="$(run_self_update "${_case_dir}/bin/awsconfd" self-update)"; rc=$?
+assert_exit "self-update refuses a missing checksum with exit 1" "1" "$rc"
+assert_contains "self-update names the missing checksum" "$out" "awsconfd.sha256"
+assert_eq "a missing checksum leaves the installed copy alone" "$before" "$(sha_of "${_case_dir}/bin/awsconfd")"
+
+setup_case "self_update_not_bash"
+make_fake_github "${_case_dir}/fake" v9.9.9
+printf '#!/bin/bash\nif then fi (\n' > "${_case_dir}/fake/site/v9.9.9/awsconfd"
+sha_of "${_case_dir}/fake/site/v9.9.9/awsconfd" | awk '{print $1 "  awsconfd"}' > "${_case_dir}/fake/site/v9.9.9/awsconfd.sha256"
+make_installed_copy "${_case_dir}/bin"
+before="$(sha_of "${_case_dir}/bin/awsconfd")"
+out="$(run_self_update "${_case_dir}/bin/awsconfd" self-update)"; rc=$?
+assert_exit "self-update refuses a download that bash cannot parse" "1" "$rc"
+assert_eq "an unparseable download leaves the installed copy alone" "$before" "$(sha_of "${_case_dir}/bin/awsconfd")"
+
+setup_case "self_update_ref"
+make_fake_github "${_case_dir}/fake" v1.0.0
+make_installed_copy "${_case_dir}/bin"
+out="$(run_self_update "${_case_dir}/bin/awsconfd" self-update --ref v1.0.0)"; rc=$?
+assert_exit "self-update --ref installs the named tag" "0" "$rc"
+assert_contains "self-update --ref fetched that tag" "$(cat "${_case_dir}/curl.log")" "/raw/v1.0.0/awsconfd"
+case "$(cat "${_case_dir}/curl.log")" in
+    *api.github.com*) fail "self-update --ref skips the releases lookup" ;;
+    *) pass "self-update --ref skips the releases lookup" ;;
+esac
+out="$(run_self_update "${_case_dir}/bin/awsconfd" self-update --ref '../evil')"; rc=$?
+assert_exit "self-update rejects a ref with .. (exit 2)" "2" "$rc"
+assert_contains "self-update says the ref is invalid" "$out" "invalid ref"
+out="$(run_self_update "${_case_dir}/bin/awsconfd" self-update --ref)"; rc=$?
+assert_exit "self-update --ref without a value exits 2" "2" "$rc"
+out="$(run_self_update "${_case_dir}/bin/awsconfd" self-update --bogus)"; rc=$?
+assert_exit "self-update rejects an unknown option with exit 2" "2" "$rc"
+
+setup_case "self_update_api_failure"
+make_fake_github "${_case_dir}/fake" v9.9.9
+make_installed_copy "${_case_dir}/bin"
+out="$(FAKE_API_FAIL=1 run_self_update "${_case_dir}/bin/awsconfd" self-update)"; rc=$?
+assert_exit "a failed release lookup exits 1" "1" "$rc"
+assert_contains "a failed release lookup suggests --ref" "$out" "--ref"
+
+setup_case "self_update_never_steps_back"
+make_fake_github "${_case_dir}/fake" v1.9.0
+make_installed_copy "${_case_dir}/bin" "1.10.0"
+before="$(sha_of "${_case_dir}/bin/awsconfd")"
+out="$(FAKE_TAG=v1.9.0 run_self_update "${_case_dir}/bin/awsconfd" self-update)"; rc=$?
+assert_exit "a copy newer than the latest release is left alone (exit 0)" "0" "$rc"
+assert_contains "self-update says the copy is newer" "$out" "newer than the latest release"
+assert_eq "self-update does not step back from 1.10.0 to v1.9.0" "$before" "$(sha_of "${_case_dir}/bin/awsconfd")"
+out="$(FAKE_TAG=v1.9.0 run_self_update "${_case_dir}/bin/awsconfd" self-update --check)"; rc=$?
+assert_exit "self-update --check on a newer copy exits 0" "0" "$rc"
+out="$(FAKE_TAG=v1.9.0 run_self_update "${_case_dir}/bin/awsconfd" self-update --ref v1.9.0)"; rc=$?
+assert_exit "--ref installs an older release on request" "0" "$rc"
+assert_eq "--ref replaced the newer copy" "$release_sum" "$(sha_of "${_case_dir}/bin/awsconfd")"
+
+setup_case "self_update_workbench_managed"
+make_fake_github "${_case_dir}/fake" v9.9.9
+wb_dir="${_case_home}/.local/share/workbench/modules/awsconfd/current"
+make_installed_copy "$wb_dir"
+before="$(sha_of "${wb_dir}/awsconfd")"
+out="$(run_self_update "${wb_dir}/awsconfd" self-update)"; rc=$?
+assert_exit "self-update on a workbench copy exits 2" "2" "$rc"
+assert_contains "self-update on a workbench copy points at wb update" "$out" "wb update awsconfd"
+assert_eq "self-update leaves a workbench copy alone" "$before" "$(sha_of "${wb_dir}/awsconfd")"
+assert_eq "self-update on a workbench copy downloads nothing" "" "$(cat "${_case_dir}/curl.log" 2>/dev/null)"
+
+setup_case "self_update_refuses_links_and_clones"
+make_fake_github "${_case_dir}/fake" v9.9.9
+make_installed_copy "${_case_dir}/real"
+mkdir -p "${_case_dir}/bin"
+ln -s "${_case_dir}/real/awsconfd" "${_case_dir}/bin/awsconfd"
+before="$(sha_of "${_case_dir}/real/awsconfd")"
+out="$(run_self_update "${_case_dir}/bin/awsconfd" self-update)"; rc=$?
+assert_exit "self-update through a symlink exits 1" "1" "$rc"
+assert_contains "self-update through a symlink names the link" "$out" "is a link to"
+assert_eq "self-update through a symlink changes nothing" "$before" "$(sha_of "${_case_dir}/real/awsconfd")"
+assert_true "the symlink is still a symlink" "$([[ -L "${_case_dir}/bin/awsconfd" ]] && echo 0 || echo 1)"
+mkdir -p "${_case_dir}/real/.git"
+out="$(run_self_update "${_case_dir}/real/awsconfd" self-update)"; rc=$?
+assert_exit "self-update in a git checkout exits 1" "1" "$rc"
+assert_contains "self-update in a git checkout suggests git pull" "$out" "git pull"
+assert_eq "self-update in a git checkout changes nothing" "$before" "$(sha_of "${_case_dir}/real/awsconfd")"
+
+setup_case "self_update_unwritable_dir"
+if [[ $(id -u) -eq 0 ]]; then
+    printf '  [SKIP] unwritable install directory (running as root)\n'
+else
+    make_fake_github "${_case_dir}/fake" v9.9.9
+    make_installed_copy "${_case_dir}/bin"
+    chmod 0555 "${_case_dir}/bin"
+    out="$(run_self_update "${_case_dir}/bin/awsconfd" self-update)"; rc=$?
+    chmod 0755 "${_case_dir}/bin"
+    assert_exit "self-update with no write permission exits 1" "1" "$rc"
+    assert_contains "self-update says it has no write permission" "$out" "no write permission"
+fi
+
+setup_case "self_update_wget_fallback"
+# A PATH with every tool except curl, plus the fake GitHub as wget.
+make_fake_github "${_case_dir}/fake" v9.9.9
+mkdir -p "${_case_dir}/nocurl"
+for tool in /usr/bin/* /bin/*; do
+    name="$(basename "$tool")"
+    case "$name" in
+        curl|wget) continue ;;
+    esac
+    [[ -e "${_case_dir}/nocurl/${name}" ]] || ln -s "$tool" "${_case_dir}/nocurl/${name}"
+done
+cp "${_case_dir}/fake/bin/curl" "${_case_dir}/nocurl/wget"
+make_installed_copy "${_case_dir}/bin"
+out="$(env PATH="${_case_dir}/nocurl" FAKE_ROOT="${_case_dir}/fake" FAKE_LOG="${_case_dir}/curl.log" \
+    FAKE_TAG=v9.9.9 "${_case_dir}/bin/awsconfd" self-update 2>&1)"; rc=$?
+assert_exit "self-update falls back to wget when there is no curl" "0" "$rc"
+assert_eq "the wget download was installed" "$release_sum" "$(sha_of "${_case_dir}/bin/awsconfd")"
+
+setup_case "self_update_shared_block_identical"
+# install.sh and awsconfd keep one copy each of the download and verify
+# functions; the plan asks for them to stay identical rather than sourced.
+extract_shared() {
+    sed -n '/^# >>> shared: release download and verify >>>$/,/^# <<< shared: release download and verify <<<$/p' "$1"
+}
+shared_bin="$(extract_shared "$BIN")"
+shared_inst="$(extract_shared "$INSTALLER")"
+assert_true "awsconfd has the shared download block" "$([[ -n $shared_bin ]] && echo 0 || echo 1)"
+assert_eq "install.sh and awsconfd share an identical download block" "$shared_bin" "$shared_inst"
 
 # =============================================================================
 section "tests/fake-aws matches the recorded AWS CLI behaviour (plan P0)"
