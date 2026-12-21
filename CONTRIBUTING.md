@@ -82,4 +82,5 @@ wb track awsconfd --branch <your-branch>
 
 Pull requests run workbench's shared module CI: shellcheck, the manifest
 validator, every `tests/check-*.sh` on Ubuntu and macOS, a real `wb add`
-round trip, and secret, malware and dangerous-pattern scans.
+round trip, and secret, malware and dangerous-pattern scans. A pull request
+that changes only documentation, and every run on `main`, runs Ubuntu only.
