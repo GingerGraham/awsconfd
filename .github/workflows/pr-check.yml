@@ -11,4 +11,4 @@ jobs:
   commit-format:
     permissions:
       contents: read
-    uses: GingerGraham/workbench-core/.github/workflows/module-pr-check.yml@v2.40.2
+    uses: GingerGraham/workbench-core/.github/workflows/module-pr-check.yml@v2.43.0
