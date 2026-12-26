@@ -2,4 +2,7 @@ blank_issues_enabled: false
 contact_links:
   - name: Troubleshooting
     url: https://github.com/GingerGraham/awsconfd#troubleshooting
-    about: Check the README's Troubleshooting section before opening an issue.
+    about: Fixes for common problems, in the README.
+  - name: Command reference
+    url: https://github.com/GingerGraham/awsconfd#command-quick-reference
+    about: Every awsconfd command and what it does.

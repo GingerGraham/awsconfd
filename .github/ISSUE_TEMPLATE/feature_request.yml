@@ -2,38 +2,47 @@ name: Feature request
 description: Suggest a change or addition
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Say what you're trying to do. A rough idea is fine. You don't need a design.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part of awsconfd?
+      description: Pick the closest. "Something else" is fine.
+      options:
+        - Setting up (init) and importing an existing config
+        - Profiles and SSO sessions (add-profile, add-sso)
+        - Building and drift (build, capture, status)
+        - Spec files (apply)
+        - Fragments, numbering and migrate
+        - Validation (doctor)
+        - The watcher and the shell hook
+        - Installing, self-update and uninstall
+        - Using awsconfd with workbench
+        - Documentation
+        - CI and releases
+        - Something else
+    validations:
+      required: true
   - type: textarea
     id: problem
     attributes:
-      label: Problem
-      description: What are you trying to do that awsconfd makes hard or impossible?
+      label: What are you trying to do?
+      description: What does awsconfd make hard or impossible today?
     validations:
       required: true
   - type: textarea
     id: solution
     attributes:
-      label: Proposed solution
+      label: What would you like to happen?
+      description: Describe it from your side, for example the command you'd run and what you'd see. Leave this empty if you're not sure.
     validations:
-      required: true
-  - type: dropdown
-    id: area
-    attributes:
-      label: Area
-      options:
-        - commands
-        - fragments / numbering
-        - spec files / apply
-        - watcher / hook
-        - installer
-        - workbench integration
-        - docs
-        - CI / release
-        - other
-    validations:
-      required: true
+      required: false
   - type: textarea
     id: alternatives
     attributes:
-      label: Alternatives considered
+      label: Anything you've tried or considered instead?
     validations:
       required: false
