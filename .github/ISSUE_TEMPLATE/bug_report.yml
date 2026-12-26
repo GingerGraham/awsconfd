@@ -2,40 +2,98 @@ name: Bug report
 description: Something awsconfd does is wrong or crashes
 labels: ["bug"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting this. The README's [Troubleshooting](https://github.com/GingerGraham/awsconfd#troubleshooting) section covers common problems. It's worth a quick look first.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part of awsconfd?
+      description: Pick the closest. "Something else" is fine.
+      options:
+        - Setting up (init) and importing an existing config
+        - Profiles and SSO sessions (add-profile, add-sso)
+        - Building and drift (build, capture, status)
+        - Spec files (apply)
+        - Fragments, numbering and migrate
+        - Validation (doctor)
+        - The watcher and the shell hook
+        - Installing, self-update and uninstall
+        - Using awsconfd with workbench
+        - Documentation
+        - CI and releases
+        - Something else
+    validations:
+      required: false
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you ran, what you expected, and what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The commands you ran, in order.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: |
+        Run the failing command again with `--verbose` and paste what it printed.
+
+        Remove anything private before you paste: account IDs, role names, SSO start URLs and profile names you don't want public.
+      render: shell
+    validations:
+      required: false
   - type: input
     id: version
     attributes:
       label: awsconfd version
-      description: Output of `awsconfd --version`.
-      placeholder: awsconfd version 0.3.0
+      description: The output of `awsconfd --version`.
+      placeholder: awsconfd version 0.3.1
     validations:
       required: true
+  - type: input
+    id: aws-cli-version
+    attributes:
+      label: AWS CLI version
+      description: The output of `aws --version`. Leave this empty if the AWS CLI isn't installed.
+      placeholder: aws-cli/2.34.22 Python/3.13.7 Linux/6.17.7 exe/x86_64.fedora.43
+    validations:
+      required: false
   - type: dropdown
     id: install-method
     attributes:
-      label: Install method
+      label: How did you install it?
       options:
-        - install.sh
-        - workbench
-        - from a clone
+        - The install script (install.sh)
+        - Through workbench (wb add awsconfd)
+        - From a clone (./install.sh --local)
     validations:
       required: true
   - type: input
     id: workbench-version
     attributes:
       label: workbench-core version
-      description: Output of `wb version`. Leave empty if you don't use workbench.
+      description: The output of `wb version`. Leave this empty if you don't use workbench.
     validations:
       required: false
   - type: dropdown
     id: os-family
     attributes:
-      label: OS family
+      label: Operating system
+      description: For WSL2 or a container, pick the distribution running inside it.
       options:
-        - Fedora / RHEL family
-        - Debian / Ubuntu family
-        - Arch family
-        - SUSE family
+        - Fedora / RHEL family (Fedora, RHEL, CentOS Stream, Rocky, Alma)
+        - Debian / Ubuntu family (Debian, Ubuntu, Linux Mint, Pop!_OS)
+        - Arch family (Arch, Omarchy, Manjaro, EndeavourOS, CachyOS, Garuda)
+        - SUSE family (openSUSE Tumbleweed or Leap, SLE)
         - Other Linux
         - macOS
     validations:
@@ -43,39 +101,30 @@ body:
   - type: input
     id: distro
     attributes:
-      label: Distro and version
-      placeholder: Fedora 43
+      label: Distribution and version
+      description: "`PRETTY_NAME` from `/etc/os-release`, or the output of `sw_vers` on macOS."
+      placeholder: Fedora Linux 43 (Workstation Edition)
     validations:
-      required: true
+      required: false
   - type: dropdown
     id: environment
     attributes:
-      label: Environment
+      label: Where was it running?
       options:
-        - Directly on the OS
+        - Directly on the OS (physical machine or VM)
         - Container
         - WSL2
+      default: 0
     validations:
       required: true
-  - type: textarea
-    id: what-happened
+  - type: dropdown
+    id: shell
     attributes:
-      label: What happened
-      description: What you expected, and what you saw instead.
+      label: Shell
+      description: The shell you ran awsconfd in. Pick the last option if the watcher or the prompt hook ran it.
+      options:
+        - bash
+        - zsh
+        - Not run from a shell I typed in (the watcher or the prompt hook)
     validations:
       required: true
-  - type: textarea
-    id: steps
-    attributes:
-      label: Steps to reproduce
-      description: The commands you ran, in order. Redact account IDs and URLs you don't want public.
-    validations:
-      required: true
-  - type: textarea
-    id: output
-    attributes:
-      label: Output
-      description: Re-run the failing command with `--verbose` and paste the output. Redact anything sensitive.
-      render: shell
-    validations:
-      required: false
