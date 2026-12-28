@@ -56,7 +56,7 @@ jobs:
     if: needs.guard.outputs.proceed == 'true'
     permissions:
       contents: read
-    uses: GingerGraham/workbench-core/.github/workflows/module-ci.yml@v2.40.2
+    uses: GingerGraham/workbench-core/.github/workflows/module-ci.yml@v2.43.0
     with:
       module_name: awsconfd
       platforms: linux
@@ -66,7 +66,7 @@ jobs:
     if: needs.guard.outputs.proceed == 'true' && needs.ci.result == 'success'
     permissions:
       contents: read
-    uses: GingerGraham/workbench-core/.github/workflows/module-release.yml@v2.40.2
+    uses: GingerGraham/workbench-core/.github/workflows/module-release.yml@v2.43.0
     with:
       bump_type: ${{ github.event.inputs.bump_type || '' }}
       reason: ${{ github.event.inputs.reason || '' }}
